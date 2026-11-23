@@ -219,11 +219,46 @@ class FaceAttendService extends ChangeNotifier {
     }
   }
 
-  Future<FaceAttendChallenge?> issueChallenge() async {
-    final res = await Supabase.instance.client.functions.invoke(
+  Future<FunctionResponse> _invokeFaceAttendFunction(Map<String, dynamic> body) async {
+    final client = Supabase.instance.client;
+    final user = UserService.instance.currentUser;
+    final headers = <String, String>{};
+
+    // 1. Proactively check and refresh session if needed
+    var session = client.auth.currentSession;
+    if (session == null || session.isExpired) {
+      try {
+        final refresh = await client.auth.refreshSession();
+        session = refresh.session ?? client.auth.currentSession;
+      } catch (_) {}
+    }
+
+    if (session != null && session.accessToken.isNotEmpty) {
+      headers['Authorization'] = 'Bearer ${session.accessToken}';
+    }
+
+    // 2. Ensure payload always carries identity parameters as fallback
+    final enrichedBody = <String, dynamic>{
+      ...body,
+      if (!body.containsKey('employee_id') && user.resolvedEmployeeId.isNotEmpty)
+        'employee_id': user.resolvedEmployeeId,
+      if (!body.containsKey('user_id') && user.dataId.isNotEmpty)
+        'user_id': user.dataId,
+      if (!body.containsKey('organization_id') && user.organizationId?.isNotEmpty == true)
+        'organization_id': user.organizationId,
+      if (!body.containsKey('email'))
+        'email': user.officeEmail ?? user.personalEmail,
+    };
+
+    return await client.functions.invoke(
       'face-attend-verify',
-      body: {'action': 'issue_challenge'},
+      body: enrichedBody,
+      headers: headers.isNotEmpty ? headers : null,
     );
+  }
+
+  Future<FaceAttendChallenge?> issueChallenge() async {
+    final res = await _invokeFaceAttendFunction({'action': 'issue_challenge'});
     final data = res.data as Map<String, dynamic>?;
     if (data == null || data['ok'] != true || data['challenge'] == null) {
       return null;
@@ -293,10 +328,7 @@ class FaceAttendService extends ChangeNotifier {
       'live_embedding': liveEmb.embedding,
     };
 
-    var res = await Supabase.instance.client.functions.invoke(
-      'face-attend-verify',
-      body: reqBody,
-    );
+    var res = await _invokeFaceAttendFunction(reqBody);
     var data = Map<String, dynamic>.from(
       (res.data as Map?) ?? {'ok': false, 'matched': false, 'message': 'Unknown error'},
     );
@@ -305,10 +337,7 @@ class FaceAttendService extends ChangeNotifier {
       final backfillDigest = await _buildBackfillDigestFromBase64(data['enrolled_images_base64'] as Map?);
       if (backfillDigest != null) {
         reqBody['backfill_digest'] = backfillDigest;
-        res = await Supabase.instance.client.functions.invoke(
-          'face-attend-verify',
-          body: reqBody,
-        );
+        res = await _invokeFaceAttendFunction(reqBody);
         data = Map<String, dynamic>.from(
           (res.data as Map?) ?? {'ok': false, 'matched': false, 'message': 'Unknown error'},
         );
@@ -363,17 +392,14 @@ class FaceAttendService extends ChangeNotifier {
       sideImages['right'] = base64Encode(rightOpt);
     }
 
-    final res = await Supabase.instance.client.functions.invoke(
-      'face-attend-verify',
-      body: {
-        'action': 'enrol_template',
-        'image_base64': base64Encode(frontOpt),
-        if (sideImages.isNotEmpty) 'side_images': sideImages,
-        'sandbox_digest': jsonEncode(digestMap),
-        'consent_version': consentVersion,
-        'language_code': languageCode,
-      },
-    );
+    final res = await _invokeFaceAttendFunction({
+      'action': 'enrol_template',
+      'image_base64': base64Encode(frontOpt),
+      if (sideImages.isNotEmpty) 'side_images': sideImages,
+      'sandbox_digest': jsonEncode(digestMap),
+      'consent_version': consentVersion,
+      'language_code': languageCode,
+    });
     await fetchTenantStatus();
     return Map<String, dynamic>.from((res.data as Map?) ?? {'ok': false, 'error': 'Unknown error'});
   }
@@ -432,19 +458,13 @@ class FaceAttendService extends ChangeNotifier {
     };
 
     try {
-      var res = await Supabase.instance.client.functions.invoke(
-        'face-attend-verify',
-        body: payload,
-      );
+      var res = await _invokeFaceAttendFunction(payload);
       var data = Map<String, dynamic>.from((res.data as Map?) ?? {});
       if (data['needs_embedding_backfill'] == true) {
         final backfillDigest = await _buildBackfillDigestFromBase64(data['enrolled_images_base64'] as Map?);
         if (backfillDigest != null) {
           payload['backfill_digest'] = backfillDigest;
-          res = await Supabase.instance.client.functions.invoke(
-            'face-attend-verify',
-            body: payload,
-          );
+          res = await _invokeFaceAttendFunction(payload);
           data = Map<String, dynamic>.from((res.data as Map?) ?? {});
         }
       }
@@ -498,26 +518,23 @@ class FaceAttendService extends ChangeNotifier {
     double? latitude,
     double? longitude,
   }) async {
-    final res = await Supabase.instance.client.functions.invoke(
-      'face-attend-verify',
-      body: {
-        'action': 'request_fallback',
-        'punch_type': punchType,
-        'reason': reason,
-        'attempt_id': attemptId,
-        'latitude': latitude,
-        'longitude': longitude,
-      },
-    );
+    final res = await _invokeFaceAttendFunction({
+      'action': 'request_fallback',
+      'punch_type': punchType,
+      'reason': reason,
+      'attempt_id': attemptId,
+      'latitude': latitude,
+      'longitude': longitude,
+    });
     final data = res.data as Map<String, dynamic>?;
     return data?['ok'] == true;
   }
 
   Future<bool> withdrawConsentAndDeleteBiometrics(String reason) async {
-    final res = await Supabase.instance.client.functions.invoke(
-      'face-attend-verify',
-      body: {'action': 'withdraw_and_delete', 'reason': reason},
-    );
+    final res = await _invokeFaceAttendFunction({
+      'action': 'withdraw_and_delete',
+      'reason': reason,
+    });
     final data = res.data as Map<String, dynamic>?;
     await fetchTenantStatus();
     return data?['ok'] == true;

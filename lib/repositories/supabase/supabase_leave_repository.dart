@@ -1,5 +1,6 @@
 // supabase_leave_repository.dart
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/config/supabase_config.dart';
 import '../../core/services/push_sender_service.dart';
@@ -17,11 +18,34 @@ import '../interfaces/employee_repository.dart';
 class SupabaseLeaveRepository implements ILeaveRepository {
   SupabaseClient get _client => Supabase.instance.client;
 
+  Future<void> _ensureAuthenticatedSession() async {
+    try {
+      var session = _client.auth.currentSession;
+      if (session == null || session.isExpired) {
+        final refresh = await _client.auth.refreshSession();
+        session = refresh.session ?? _client.auth.currentSession;
+      }
+      if (session == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final res = await _client.auth.recoverSession(rawToken);
+          session = res.session;
+          secureLog('[Leave] Recovered session from stored token');
+        }
+      }
+    } catch (e) {
+      secureLog('[Leave] _ensureAuthenticatedSession note: $e');
+    }
+  }
+
   @override
   Future<List<LeaveTypeConfigModel>> getLeaveTypes(
       String organizationId) async {
     try {
       if (!SupabaseConfig.isConfigured) return [];
+      await _ensureAuthenticatedSession();
       final user = UserService.instance.currentUser;
       final orgId = user.companyId.isNotEmpty ? user.companyId : organizationId;
 
@@ -99,6 +123,7 @@ class SupabaseLeaveRepository implements ILeaveRepository {
       if (!SupabaseConfig.isConfigured) {
         return LeaveBalanceModel.empty();
       }
+      await _ensureAuthenticatedSession();
 
       final user = UserService.instance.currentUser;
       final candidateIds = <String>{
@@ -350,6 +375,7 @@ class SupabaseLeaveRepository implements ILeaveRepository {
       if (!SupabaseConfig.isConfigured) {
         return [];
       }
+      await _ensureAuthenticatedSession();
 
       final user = UserService.instance.currentUser;
       final targetId = (user.employeeUuid?.isNotEmpty == true)
@@ -428,6 +454,7 @@ class SupabaseLeaveRepository implements ILeaveRepository {
 
   @override
   Future<LeaveRequestModel> applyLeave(LeaveRequestModel request) async {
+    await _ensureAuthenticatedSession();
     final user = UserService.instance.currentUser;
     final typeName = request.leaveTypeName ?? _leaveTypeName(request.type);
     String typeCode = request.leaveTypeCode ?? _leaveTypeCode(request.type);
@@ -633,6 +660,7 @@ class SupabaseLeaveRepository implements ILeaveRepository {
 
   @override
   Future<void> cancelLeave(String requestId, {String? reason}) async {
+    await _ensureAuthenticatedSession();
     final user = UserService.instance.currentUser;
     final orgId = user.tenantId;
 

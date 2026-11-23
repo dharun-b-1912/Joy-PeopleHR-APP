@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/config/supabase_config.dart';
@@ -94,6 +95,15 @@ class SupabaseAuthRepository implements IAuthRepository {
       );
 
       if (resolution.success && resolution.userModel != null) {
+        if (response.session != null) {
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+            final persistStr = jsonEncode(response.session!.toJson());
+            await prefs.setString(tokenKey, persistStr);
+            await prefs.setString("flutter.$tokenKey", persistStr);
+          } catch (_) {}
+        }
         UserService.instance.setUser(resolution.userModel!);
         await UserService.instance.persistUser(resolution.userModel!);
         logProcess(
@@ -210,6 +220,12 @@ class SupabaseAuthRepository implements IAuthRepository {
         'code': prevUser.employeeId,
         'uuid': prevUser.dataId,
       });
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        await prefs.remove(tokenKey);
+        await prefs.remove("flutter.$tokenKey");
+      } catch (_) {}
       await _client.auth.signOut();
       secureLog('[Auth] Signed out from Supabase Auth');
     } catch (e) {
@@ -260,6 +276,13 @@ class SupabaseAuthRepository implements IAuthRepository {
           secureLog('[Auth] Stored Supabase token is expired — attempting auto-refresh...');
           final refreshRes = await _client.auth.refreshSession();
           session = refreshRes.session;
+          if (session != null) {
+            final prefs = await SharedPreferences.getInstance();
+            final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+            final persistStr = jsonEncode(session.toJson());
+            await prefs.setString(tokenKey, persistStr);
+            await prefs.setString("flutter.$tokenKey", persistStr);
+          }
           secureLog('[Auth] Token refresh successful for ${session?.user.email}');
         } catch (refreshErr) {
           secureLog('[Auth] Token auto-refresh notice: $refreshErr');
