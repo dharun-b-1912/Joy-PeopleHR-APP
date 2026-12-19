@@ -39,7 +39,8 @@ class InAppNotificationBanner extends StatefulWidget {
       HapticFeedback.mediumImpact();
     } catch (_) {}
 
-    final overlay = Overlay.of(context);
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
     late OverlayEntry entry;
 
     entry = OverlayEntry(

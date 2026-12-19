@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'package:universal_io/io.dart' show Platform;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:in_app_update/in_app_update.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -56,19 +58,35 @@ class AppUpdateService extends ChangeNotifier {
   AppUpdateService._internal();
 
   static const String _prefSnoozeKey = 'app_update_snooze_timestamp';
+  static const String _prefSnoozedBuildKey = 'app_update_snoozed_build_v1';
   static const String _defaultPlayStoreUrl = 'https://play.google.com/store/apps/details?id=com.joypeoplehr.app';
   static const String _defaultMarketUrl = 'market://details?id=com.joypeoplehr.app';
+  static const String _versionMonitorEndpoint = 'https://app.joypeoplehr.com/api/mobile/app-version';
 
   AppUpdateInfo? _updateInfo;
   bool _isChecking = false;
   bool _isDialogShowing = false;
+  bool _hasAutoPromptedThisSession = false;
 
   AppUpdateInfo? get updateInfo => _updateInfo;
   bool get isChecking => _isChecking;
   bool get isDialogShowing => _isDialogShowing;
   bool get hasUpdate => _updateInfo?.isUpdateAvailable ?? false;
 
-  /// Checks for newer versions against remote Supabase config
+  int _compareSemver(String a, String b) {
+    final pa = a.split('.').map((e) => int.tryParse(e.trim()) ?? 0).toList();
+    final pb = b.split('.').map((e) => int.tryParse(e.trim()) ?? 0).toList();
+    final len = pa.length > pb.length ? pa.length : (pb.length > 3 ? pb.length : 3);
+    for (int i = 0; i < len; i++) {
+      final va = i < pa.length ? pa[i] : 0;
+      final vb = i < pb.length ? pb[i] : 0;
+      if (va < vb) return -1;
+      if (va > vb) return 1;
+    }
+    return 0;
+  }
+
+  /// Checks for newer versions via the dedicated backend monitor (with Supabase fallback)
   Future<AppUpdateInfo> checkForUpdate({bool ignoreSnooze = false}) async {
     if (_isChecking && _updateInfo != null) return _updateInfo!;
     _isChecking = true;
@@ -77,32 +95,71 @@ class AppUpdateService extends ChangeNotifier {
     try {
       await AppVersionService.instance.init();
       final currentVer = AppVersionService.instance.version;
-      final currentBuild = int.tryParse(AppVersionService.instance.buildNumber) ?? 31;
+      final currentBuild = int.tryParse(AppVersionService.instance.buildNumber) ?? 44;
 
-      // Query Supabase for remote version config matching runtime platform
       final String targetPlatform = kIsWeb ? 'web' : (Platform.isIOS ? 'ios' : 'android');
       Map<String, dynamic>? remoteRow;
+
+      // 1. Primary: Dedicated backend app-version monitor endpoint
       try {
-        final res = await Supabase.instance.client
-            .from('app_versions')
-            .select('*')
-            .eq('platform', targetPlatform)
-            .eq('is_active', true)
-            .maybeSingle();
-        remoteRow = res;
+        final uri = Uri.parse(_versionMonitorEndpoint).replace(queryParameters: {
+          'platform': targetPlatform,
+          'version': currentVer,
+          'build': currentBuild.toString(),
+        });
+        final resp = await http.get(
+          uri,
+          headers: const {'Cache-Control': 'no-cache', 'Pragma': 'no-cache'},
+        ).timeout(const Duration(seconds: 5));
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(resp.body);
+          if (decoded is Map<String, dynamic> && decoded['ok'] == true) {
+            remoteRow = decoded;
+          }
+        }
       } catch (e) {
-        secureLog('[AppUpdate] Notice: app_versions query fallback: $e');
+        secureLog('[AppUpdate] Backend version monitor fallback: $e');
+      }
+
+      // 2. Fallback: Direct Supabase app_versions query
+      if (remoteRow == null) {
+        try {
+          final res = await Supabase.instance.client
+              .from('app_versions')
+              .select('*')
+              .eq('platform', targetPlatform)
+              .eq('is_active', true)
+              .order('latest_build_number', ascending: false)
+              .limit(1)
+              .maybeSingle();
+          remoteRow = res;
+        } catch (e) {
+          secureLog('[AppUpdate] Notice: app_versions query fallback: $e');
+        }
       }
 
       if (remoteRow != null) {
-        final latestVer = (remoteRow['latest_version'] as String?) ?? currentVer;
+        final latestVer = (remoteRow['latest_version'] as String?)?.trim() ?? currentVer;
         final latestBuild = (remoteRow['latest_build_number'] as num?)?.toInt() ?? currentBuild;
+        final minReqBuild = (remoteRow['min_required_build_number'] as num?)?.toInt() ?? 0;
         final releaseNotes = (remoteRow['release_notes'] as String?) ??
-            '• Unified payslips with accurate deductions\n• Automated leave calculation improvements\n• Clean push notifications\n• Upgraded top UI aura styling';
+            '• Performance & cache optimizations\n• Reliable sign-out & session sync\n• Unified payslips & leave updates';
         final playStoreUrl = (remoteRow['play_store_url'] as String?) ?? _defaultPlayStoreUrl;
-        final isForce = (remoteRow['is_force_update'] as bool?) ?? false;
+        final isForce = ((remoteRow['is_force_update'] as bool?) ?? false) ||
+            (minReqBuild > 0 && currentBuild < minReqBuild);
 
-        final isAvailable = latestBuild > currentBuild;
+        // Authoritative comparison: never trigger an update once installed build >= latestBuild
+        bool isAvailable;
+        if (remoteRow.containsKey('update_available') && remoteRow['update_available'] is bool) {
+          isAvailable = (remoteRow['update_available'] as bool) && (currentBuild < latestBuild);
+        } else {
+          isAvailable = currentBuild < latestBuild ||
+              (currentBuild == latestBuild && _compareSemver(currentVer, latestVer) < 0);
+        }
+
+        if (!isAvailable) {
+          await clearSnooze();
+        }
 
         _updateInfo = AppUpdateInfo(
           currentVersion: currentVer,
@@ -124,7 +181,7 @@ class AppUpdateService extends ChangeNotifier {
     } catch (e) {
       secureLog('[AppUpdate] General check error: $e');
       final currentVer = AppVersionService.instance.version;
-      final currentBuild = int.tryParse(AppVersionService.instance.buildNumber) ?? 31;
+      final currentBuild = int.tryParse(AppVersionService.instance.buildNumber) ?? 44;
       _updateInfo = AppUpdateInfo.upToDate(
         currentVersion: currentVer,
         currentBuildNumber: currentBuild,
@@ -137,12 +194,19 @@ class AppUpdateService extends ChangeNotifier {
     return _updateInfo!;
   }
 
-  /// Checks if the employee snoozed update prompt within the last 24 hours
-  Future<bool> isSnoozed() async {
+  /// Checks if the employee snoozed update prompt for this target build within the last 24 hours
+  Future<bool> isSnoozed({int? targetBuild}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final snoozeTimestamp = prefs.getInt(_prefSnoozeKey);
       if (snoozeTimestamp == null) return false;
+
+      if (targetBuild != null) {
+        final snoozedBuild = prefs.getInt(_prefSnoozedBuildKey) ?? 0;
+        if (snoozedBuild > 0 && targetBuild > snoozedBuild) {
+          return false;
+        }
+      }
 
       final snoozedAt = DateTime.fromMillisecondsSinceEpoch(snoozeTimestamp);
       final difference = DateTime.now().difference(snoozedAt);
@@ -152,11 +216,23 @@ class AppUpdateService extends ChangeNotifier {
     }
   }
 
-  /// Snoozes non-forced update prompts for 24 hours
-  Future<void> snoozeUpdate() async {
+  /// Snoozes non-forced update prompts for 24 hours for the latest checked build
+  Future<void> snoozeUpdate({int? targetBuild}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setInt(_prefSnoozeKey, DateTime.now().millisecondsSinceEpoch);
+      final buildToSnooze = targetBuild ?? _updateInfo?.latestBuildNumber ?? 0;
+      if (buildToSnooze > 0) {
+        await prefs.setInt(_prefSnoozedBuildKey, buildToSnooze);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> clearSnooze() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefSnoozeKey);
+      await prefs.remove(_prefSnoozedBuildKey);
     } catch (_) {}
   }
 
@@ -207,6 +283,9 @@ class AppUpdateService extends ChangeNotifier {
       }
     }
 
+    // Snooze update prompt so navigating to store or returning does not loop repeatedly
+    await snoozeUpdate();
+
     // Direct store launch fallback
     await openPlayStore(targetUrl: targetUrl);
   }
@@ -214,6 +293,7 @@ class AppUpdateService extends ChangeNotifier {
   /// Evaluates update state and presents the update modal dialog if available
   Future<void> checkAndShowUpdateDialog(BuildContext context, {bool forceShow = false}) async {
     if (_isDialogShowing && !forceShow) return;
+    if (!forceShow && _hasAutoPromptedThisSession) return;
 
     final info = await checkForUpdate(ignoreSnooze: forceShow);
     if (!context.mounted) return;
@@ -275,12 +355,13 @@ class AppUpdateService extends ChangeNotifier {
     }
 
     if (!forceShow && !info.isForceUpdate) {
-      final snoozed = await isSnoozed();
+      final snoozed = await isSnoozed(targetBuild: info.latestBuildNumber);
       if (snoozed) return;
     }
 
     if (context.mounted && !_isDialogShowing) {
       _isDialogShowing = true;
+      _hasAutoPromptedThisSession = true;
       showDialog(
         context: context,
         barrierDismissible: !info.isForceUpdate,
@@ -454,7 +535,8 @@ class AppUpdateDialog extends StatelessWidget {
               // Primary CTA: Update Now (Native In-App Update / Store)
               ElevatedButton(
                 onPressed: () async {
-                  if (!info.isForceUpdate) {
+                  await AppUpdateService.instance.snoozeUpdate();
+                  if (!info.isForceUpdate && context.mounted) {
                     Navigator.of(context).pop();
                   }
                   await AppUpdateService.instance.performUpdate(

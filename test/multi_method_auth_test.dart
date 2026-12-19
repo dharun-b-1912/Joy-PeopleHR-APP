@@ -53,6 +53,12 @@ class FakeAuthRepository implements IAuthRepository {
   Future<PayrollStatutoryModel?> getSensitiveStatutoryDetails(
           String employeeId) async =>
       null;
+
+  @override
+  Future<bool> deleteAccount() async => true;
+
+  @override
+  Future<bool> requestAccountDeletion({String? reason}) async => true;
 }
 
 AuthGatewayService buildGateway(

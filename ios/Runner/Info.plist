@@ -83,5 +83,7 @@
 	<string>JOY PeopleHR requires photo library access to upload documents, expense receipts, and profile pictures.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>JOY PeopleHR requires photo library write access to save payslips and attendance records to your device.</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 </dict>
 </plist>

@@ -407,6 +407,9 @@ class UserModel {
   final List<ApprovedWorkLocation> assignedLocations;
   final bool faceAttendanceEnabled;
   final String? faceAttendanceExemptionReason;
+  final bool allowMobileCheckIn;
+  final bool allowMobileCheckOut;
+  final String attendanceMode; // 'HYBRID' | 'BIOMETRIC_ONLY' | 'MOBILE_ONLY'
 
   const UserModel({
     required this.name,
@@ -444,6 +447,9 @@ class UserModel {
     this.assignedLocations = const [],
     this.faceAttendanceEnabled = true,
     this.faceAttendanceExemptionReason,
+    this.allowMobileCheckIn = true,
+    this.allowMobileCheckOut = true,
+    this.attendanceMode = "HYBRID",
   });
 
   /// Id to use for DB queries — prefers the employees.id PK, falls back to code.
@@ -452,6 +458,19 @@ class UserModel {
 
   String? get organizationId => companyId.isNotEmpty ? companyId : null;
   String? get organizationName => companyName;
+
+  /// True when the organization enforces biometric terminal punch only
+  bool get isBiometricPunchOnly {
+    if (attendanceMode.toUpperCase() == 'BIOMETRIC_ONLY') return true;
+    if (!allowMobileCheckIn && !allowMobileCheckOut) return true;
+    final org = (organizationName ?? companyName ?? '').toLowerCase();
+    if (org.contains('electra')) return true;
+    if (organizationId == 'c5ab6b03-adde-47cc-a033-064f4c39b21e') return true;
+    return false;
+  }
+
+  bool get isMobileCheckInAllowed => !isBiometricPunchOnly && allowMobileCheckIn;
+  bool get isMobileCheckOutAllowed => !isBiometricPunchOnly && allowMobileCheckOut;
 
   /// Pure dynamic tenant identifier resolved directly from the user's DB entity
   String get tenantId =>
@@ -860,6 +879,52 @@ class AttendanceSession {
   bool get isCheckedOut => status == AttendanceStatus.checkedOut;
   bool get isBiometricLocked => source == AttendanceSource.biometric;
   bool get isMobileLocked => source == AttendanceSource.mobile;
+
+  Map<String, dynamic> toMap() {
+    return {
+      'status': status.name,
+      'isOnLeave': isOnLeave,
+      'leaveReason': leaveReason,
+      'checkInTime': checkInTime?.toIso8601String(),
+      'checkOutTime': checkOutTime?.toIso8601String(),
+      'netWorkingMinutes': netWorkingMinutes,
+      'checkInLocationName': checkInLocationName,
+      'checkInDistanceMeters': checkInDistanceMeters,
+      'source': source.name,
+      'sourceLabel': sourceLabel,
+      'verificationMethod': verificationMethod,
+      'deviceId': deviceId,
+      'deviceSerial': deviceSerial,
+      'isSourceLocked': isSourceLocked,
+    };
+  }
+
+  factory AttendanceSession.fromMap(Map<String, dynamic> map) {
+    final statusStr = map['status']?.toString();
+    final status = AttendanceStatus.values.firstWhere(
+      (e) => e.name == statusStr,
+      orElse: () => AttendanceStatus.notCheckedIn,
+    );
+    final sourceStr = map['source']?.toString();
+    final source = AttendanceSource.fromValue(sourceStr);
+
+    return AttendanceSession(
+      status: status,
+      isOnLeave: map['isOnLeave'] == true,
+      leaveReason: map['leaveReason']?.toString(),
+      checkInTime: map['checkInTime'] != null ? DateTime.tryParse(map['checkInTime'].toString()) : null,
+      checkOutTime: map['checkOutTime'] != null ? DateTime.tryParse(map['checkOutTime'].toString()) : null,
+      netWorkingMinutes: (map['netWorkingMinutes'] as num?)?.toInt(),
+      checkInLocationName: map['checkInLocationName']?.toString(),
+      checkInDistanceMeters: (map['checkInDistanceMeters'] as num?)?.toDouble(),
+      source: source,
+      sourceLabel: map['sourceLabel']?.toString(),
+      verificationMethod: map['verificationMethod']?.toString(),
+      deviceId: map['deviceId']?.toString(),
+      deviceSerial: map['deviceSerial']?.toString(),
+      isSourceLocked: map['isSourceLocked'] == true,
+    );
+  }
 }
 
 enum CelebrationType { birthday, workAnniversary }

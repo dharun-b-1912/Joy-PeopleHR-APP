@@ -11,6 +11,7 @@ import 'package:workforce_os/core/services/attendance_service.dart';
 import 'package:workforce_os/core/services/location_service.dart';
 import 'package:workforce_os/core/services/shift_tracking_service.dart';
 import 'package:workforce_os/core/services/background_tracking_service.dart';
+import 'package:workforce_os/core/services/tenant_entitlement_service.dart';
 import 'package:workforce_os/core/services/user_service.dart';
 import 'package:workforce_os/core/theme/klarna_tokens.dart';
 import 'package:workforce_os/core/utils/secure_log.dart';
@@ -23,6 +24,7 @@ import 'package:workforce_os/features/employee/profile/screens/profile_screen.da
 import 'package:workforce_os/features/employee/lms/screens/employee_lms_catalog_screen.dart';
 import 'package:workforce_os/repositories/supabase/supabase_auth_repository.dart';
 import 'package:workforce_os/widgets/floating_bottom_nav.dart';
+import 'package:workforce_os/widgets/live_shift_tracking_overlay.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'firebase_options.dart';
@@ -36,6 +38,9 @@ import 'package:geolocator/geolocator.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Cap in-memory image cache to prevent mobile cache overload / OOM
+  PaintingBinding.instance.imageCache.maximumSize = 80;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 40 * 1024 * 1024;
   logBootHeader();
   logProcess('BOOT', 'Starting JOY PeopleHR Flutter App (Web=$kIsWeb, Debug=$kDebugMode)');
 
@@ -103,6 +108,7 @@ void main() async {
 
   // Launch UI immediately after Supabase init; initialize telemetry & push non-blockingly
   unawaited(_initializePlatformServices());
+  unawaited(UserService.instance.purgeAppCache(maxAge: const Duration(days: 3)));
 
   logProcess('BOOT', 'Launching JoyPeopleHRApp root widget');
   runApp(const JoyPeopleHRApp());
@@ -111,27 +117,51 @@ void main() async {
 Future<void> _sanitizeGhostSessionsBeforeBoot() async {
   try {
     final prefs = await SharedPreferences.getInstance();
+    const int currentAuthSchemaVersion = 2;
+    final int storedSchemaVersion = prefs.getInt('sp_auth_schema_version') ?? 1;
+
     final rawJson = prefs.getString('sp_cached_user_model_v1');
-    if (rawJson == null || rawJson.trim().isEmpty) return;
+    if (rawJson == null || rawJson.trim().isEmpty) {
+      if (storedSchemaVersion < currentAuthSchemaVersion) {
+        await prefs.setInt('sp_auth_schema_version', currentAuthSchemaVersion);
+      }
+      return;
+    }
 
     final map = jsonDecode(rawJson) as Map<String, dynamic>;
     final name = (map['name'] ?? '').toString().trim().toUpperCase();
     final empId = (map['employeeId'] ?? map['employee_id'] ?? '').toString().trim().toUpperCase();
     final email = (map['officeEmail'] ?? map['personalEmail'] ?? '').toString().trim().toLowerCase();
+    final companyUuid = (map['companyUuid'] ?? map['company_uuid'] ?? map['organizationId'] ?? map['organization_id'] ?? '').toString().trim();
 
-    var currentSession = Supabase.instance.client.auth.currentSession;
-    if (currentSession == null) {
-      final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-      final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
-      if (rawToken != null && rawToken.trim().isNotEmpty) {
-        try {
-          final res = await Supabase.instance.client.auth.recoverSession(rawToken);
-          currentSession = res.session;
-        } catch (_) {}
+    final currentSession = Supabase.instance.client.auth.currentSession;
+    final sessionEmail = currentSession?.user.email?.toLowerCase().trim();
+    final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+    final hasToken = (prefs.getString(tokenKey)?.trim().isNotEmpty ?? false) ||
+        (prefs.getString("flutter.$tokenKey")?.trim().isNotEmpty ?? false);
+
+    final companyName = (map['companyName'] ?? map['company_name'] ?? '').toString().trim().toUpperCase();
+    if (empId.startsWith('EMP-') ||
+        companyName == 'GMAIL' ||
+        companyName == 'YAHOO' ||
+        companyName == 'OUTLOOK' ||
+        (storedSchemaVersion < currentAuthSchemaVersion && companyUuid.isEmpty)) {
+      await prefs.remove('sp_cached_user_model_v1');
+      if (!hasToken && currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
       }
+      await prefs.setInt('sp_auth_schema_version', currentAuthSchemaVersion);
+      logProcess('BOOT', 'Auto-migrated stale profile cache ($empId / $companyName) on app upgrade');
+      return;
     }
 
-    final sessionEmail = currentSession?.user.email?.toLowerCase().trim();
+    if (storedSchemaVersion < currentAuthSchemaVersion) {
+      if (!hasToken && currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        logProcess('BOOT', 'Cleared unauthenticated legacy session on app upgrade');
+      }
+      await prefs.setInt('sp_auth_schema_version', currentAuthSchemaVersion);
+    }
 
     // Only perform ghost-session sanitization when a confirmed conflicting session exists
     if (sessionEmail != null && sessionEmail.isNotEmpty) {
@@ -337,9 +367,8 @@ class _AuthGatekeeperState extends State<AuthGatekeeper> {
         if (!mounted) return;
 
         if (event == AuthChangeEvent.signedIn ||
-            event == AuthChangeEvent.tokenRefreshed ||
-            event == AuthChangeEvent.initialSession) {
-          if (data.session != null) {
+            event == AuthChangeEvent.tokenRefreshed) {
+          if (data.session != null && !_isAuthenticated) {
             if (_isCheckingSessionRunning) {
               _pendingSessionCheck = true;
             } else {
@@ -347,14 +376,9 @@ class _AuthGatekeeperState extends State<AuthGatekeeper> {
             }
           }
         } else if (event == AuthChangeEvent.signedOut) {
-          // Never clear local persistent session on involuntary signedOut events!
-          // Gotrue emits involuntary signedOut on cold boot, network disconnects,
-          // or during token refresh delays.
-          // Explicit user-initiated signouts are handled via SupabaseAuthRepository.signOut()
-          // which directly invokes UserService.instance.clearUser().
-          // Only on web with an explicit user-initiated signout (e.g. from another tab) do we clear.
-          if (kIsWeb && data.signOutReason == SignOutReason.userInitiated) {
-            await UserService.instance.clearUser();
+          final explicitOut = await UserService.instance.isExplicitlyLoggedOut();
+          if (data.signOutReason == SignOutReason.userInitiated || explicitOut) {
+            await UserService.instance.clearUser(explicitLogout: true);
             if (mounted) {
               setState(() {
                 _isAuthenticated = false;
@@ -396,19 +420,7 @@ class _AuthGatekeeperState extends State<AuthGatekeeper> {
       try {
         final cachedUser = await UserService.instance.loadCachedUser();
         if (cachedUser != null) {
-          var currentSession = Supabase.instance.client.auth.currentSession;
-          if (currentSession == null) {
-            try {
-              final prefs = await SharedPreferences.getInstance();
-              final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-              final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
-              if (rawToken != null && rawToken.trim().isNotEmpty) {
-                final recovered = await Supabase.instance.client.auth.recoverSession(rawToken);
-                currentSession = recovered.session;
-              }
-            } catch (_) {}
-          }
-
+          final currentSession = Supabase.instance.client.auth.currentSession;
           final sessionEmail = currentSession?.user.email?.toLowerCase().trim();
 
           final isDemoUser = cachedUser.employeeId == 'JCS-099' ||
@@ -516,16 +528,23 @@ class _AuthGatekeeperState extends State<AuthGatekeeper> {
 
       // If user came from restoreSession OR verified active Supabase session with local user:
       final currentActiveSession = Supabase.instance.client.auth.currentSession;
+      final explicitOut = await UserService.instance.isExplicitlyLoggedOut();
+      final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+      final hasPersistedToken = !explicitOut &&
+          ((prefs.getString(tokenKey)?.trim().isNotEmpty ?? false) ||
+              (prefs.getString("flutter.$tokenKey")?.trim().isNotEmpty ?? false));
+      final hasValidLocalUser = UserService.instance.isLoggedIn &&
+          UserService.instance.currentUser.name != 'Guest';
+
       final bool isAuth;
       if (user != null) {
         isAuth = true;
-      } else if (currentActiveSession != null &&
-          UserService.instance.isLoggedIn &&
-          UserService.instance.currentUser.name != 'Guest') {
+      } else if (hasValidLocalUser && !explicitOut && (currentActiveSession != null || hasPersistedToken)) {
+        // Never wipe a valid local session on cold-start timeout or offline refresh delay
         isAuth = true;
       } else {
         // No valid Supabase session exists on this device — strictly unauthenticated
-        await UserService.instance.clearUser();
+        await UserService.instance.clearUser(explicitLogout: explicitOut);
         isAuth = false;
       }
 
@@ -541,13 +560,6 @@ class _AuthGatekeeperState extends State<AuthGatekeeper> {
           _isCheckingSession = false;
           _isAuthenticated = isAuth;
           _permissionsGranted = hasPermissions;
-        });
-
-        // Check for updates on startup (catches security and mandatory updates early)
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            AppUpdateService.instance.checkAndShowUpdateDialog(context);
-          }
         });
       }
     } catch (e, st) {
@@ -786,12 +798,14 @@ class TabDescriptor {
   });
 }
 
-class _MainTabShellState extends State<MainTabShell> {
+class _MainTabShellState extends State<MainTabShell> with WidgetsBindingObserver {
   int _currentIndex = 0;
+  DateTime? _lastResumeSyncAt;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     UserService.instance.addListener(_onUserChanged);
 
     // Register notification navigation callbacks
@@ -820,7 +834,44 @@ class _MainTabShellState extends State<MainTabShell> {
   }
 
   @override
+  void didHaveMemoryPressure() {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncAppDataOnResume();
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      // Release decoded bitmaps when backgrounded to stay well under Android P90 memory limits
+      PaintingBinding.instance.imageCache.clear();
+    }
+  }
+
+  Future<void> _syncAppDataOnResume() async {
+    final now = DateTime.now();
+    if (_lastResumeSyncAt != null && now.difference(_lastResumeSyncAt!).inSeconds < 60) {
+      return;
+    }
+    _lastResumeSyncAt = now;
+    final user = UserService.instance.currentUser;
+    if (!UserService.instance.isLoggedIn || user.name == 'Guest') return;
+
+    try {
+      await Future.wait<void>([
+        AttendanceService.instance.fetchTodayAttendance().then((_) {}, onError: (_) {}),
+        LocationService.instance.refreshLocationsAndEvaluate().then((_) {}, onError: (_) {}),
+        TenantEntitlementService.instance.syncFromSupabase(
+          organizationId: user.organizationId ?? user.companyId,
+        ).then((_) {}, onError: (_) {}),
+      ]);
+    } catch (_) {}
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     PushNotificationService.onNavigateToTab = null;
     PushNotificationService.onOpenScreen = null;
     UserService.instance.removeListener(_onUserChanged);
@@ -916,6 +967,7 @@ class _MainTabShellState extends State<MainTabShell> {
                 },
               ),
             ),
+            const LiveShiftTrackingOverlay(),
           ],
         ),
       ),

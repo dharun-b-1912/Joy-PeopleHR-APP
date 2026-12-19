@@ -4,6 +4,8 @@ import '../utils/query_timeout.dart';
 import '../utils/secure_log.dart';
 import '../utils/validators.dart';
 import 'employee_profile_mapper.dart';
+import 'app_cache_service.dart';
+import 'user_service.dart';
 
 /// State machine states for the Canonical Employee Identity Resolver
 enum IdentityResolutionState {
@@ -112,10 +114,23 @@ class EmployeeIdentityResolver {
       final cleanEmail = authEmail?.trim();
       secureLog('[Identity] Starting resilient resolution for auth_user_id=$authUid, email=$cleanEmail');
 
+      // Ensure expired access token is refreshed before querying RLS-protected tables on cold start
+      try {
+        final activeSession = client.auth.currentSession;
+        if (activeSession != null && activeSession.isExpired) {
+          await client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        }
+      } catch (refreshErr) {
+        secureLog('[Identity] Pre-resolution session refresh notice: $refreshErr');
+      }
+
       String? appUserEmployeeId;
       String? resolvedRole;
       String? appUserStatus;
       String? appUserRowId;
+      String? appUserOrgId;
+      String? appUserFullName;
+      String? appUserPhone;
 
       // ── 1. Look up user_profiles by auth_user_id (Canonical) ───────────────
       try {
@@ -134,15 +149,23 @@ class EmployeeIdentityResolver {
           if (rawEmpId != null && rawEmpId.isNotEmpty) {
             appUserEmployeeId = rawEmpId;
           }
+          appUserOrgId = userProfile['organization_id']?.toString().trim();
+          appUserFullName = userProfile['full_name']?.toString().trim();
+          appUserPhone = userProfile['phone']?.toString().trim();
           appUserStatus = (userProfile['status']?.toString() ?? 'ACTIVE').toUpperCase();
           resolvedRole = userProfile['role']?.toString() ?? 'EMPLOYEE';
-          secureLog('[Identity] user_profiles found -> id=$appUserRowId, employee_id=$appUserEmployeeId, org=${userProfile['organization_id']}');
+          secureLog('[Identity] user_profiles found -> id=$appUserRowId, employee_id=$appUserEmployeeId, org=$appUserOrgId');
         }
       } catch (e) {
         secureLog('[Identity] user_profiles by auth_user_id notice: $e');
       }
 
-      String? candidateEmployeeUuid = appUserEmployeeId;
+      final metaEmpId = client.auth.currentUser?.userMetadata?['employee_id']?.toString().trim();
+      final metaOrgId = client.auth.currentUser?.userMetadata?['organization_id']?.toString().trim();
+      if ((appUserOrgId == null || appUserOrgId.isEmpty) && metaOrgId != null && metaOrgId.isNotEmpty) {
+        appUserOrgId = metaOrgId;
+      }
+      String? candidateEmployeeUuid = appUserEmployeeId ?? ((metaEmpId != null && metaEmpId.isNotEmpty) ? metaEmpId : null);
       Map<String, dynamic>? empRecord;
 
       // ── 5. Query employees table ────────────────────────────────────────
@@ -245,6 +268,49 @@ class EmployeeIdentityResolver {
         }
       }
 
+      bool usedCachedIdentity = false;
+      if (empRecord == null) {
+        final cached = await AppCacheService.getIdentityCache(authUid);
+        if (cached != null) {
+          empRecord = cached.empRecord;
+          resolvedRole ??= cached.role;
+          usedCachedIdentity = true;
+          secureLog('[Identity] Loaded SWR cached employee profile for authUid=$authUid');
+        }
+      }
+
+      // Guard: Never overwrite an already-verified real cached employee profile
+      // with a synthesized fallback (e.g. during cold-start network hiccup).
+      if (empRecord == null) {
+        try {
+          final existingUser = await UserService.instance.loadCachedUser();
+          final existingEmail = existingUser?.officeEmail?.trim().toLowerCase();
+          final matchesEmail = cleanEmail == null ||
+              cleanEmail.isEmpty ||
+              existingEmail == null ||
+              existingEmail.isEmpty ||
+              existingEmail == cleanEmail.toLowerCase();
+          if (existingUser != null &&
+              existingUser.name != 'Guest' &&
+              existingUser.employeeId.isNotEmpty &&
+              !existingUser.employeeId.startsWith('EMP-') &&
+              matchesEmail) {
+            secureLog('[Identity] Preserving verified cached employee ${existingUser.employeeId} instead of synthesizing fallback');
+            return IdentityResolutionResult.success(
+              employeeUuid: existingUser.employeeUuid ?? candidateEmployeeUuid ?? authUid,
+              employeeData: <String, dynamic>{
+                'id': existingUser.employeeUuid ?? candidateEmployeeUuid ?? authUid,
+                'employee_code': existingUser.employeeId,
+                'display_name': existingUser.name,
+                'organization_id': existingUser.companyUuid ?? appUserOrgId,
+              },
+              userModel: existingUser,
+              role: existingUser.role,
+            );
+          }
+        } catch (_) {}
+      }
+
       // ── 6. Strategy F: Fallback Provisioning for Authenticated Users ──────
       // If employee row is not yet in the database, synthesize the profile from
       // authenticated Supabase credentials so the user is never locked out.
@@ -258,7 +324,9 @@ class EmployeeIdentityResolver {
         final lastName = rawWords.length > 1 && rawWords.last.isNotEmpty
             ? '${rawWords.last[0].toUpperCase()}${rawWords.last.substring(1)}'
             : '';
-        final fullName = lastName.isNotEmpty ? '$firstName $lastName' : firstName;
+        final fallbackFullName = (appUserFullName != null && appUserFullName.isNotEmpty)
+            ? appUserFullName
+            : (lastName.isNotEmpty ? '$firstName $lastName' : firstName);
         final codeSnippet = authUid.replaceAll('-', '').substring(0, authUid.length >= 4 ? 4 : authUid.length).toUpperCase();
 
         final domainName = (cleanEmail != null && cleanEmail.contains('@'))
@@ -272,12 +340,15 @@ class EmployeeIdentityResolver {
           'id': candidateEmployeeUuid ?? authUid,
           'user_id': authUid,
           'auth_user_id': authUid,
+          if (appUserOrgId != null && appUserOrgId.isNotEmpty) 'organization_id': appUserOrgId,
           'employee_code': 'EMP-$codeSnippet',
           'first_name': firstName,
           'last_name': lastName,
-          'display_name': fullName,
+          'display_name': fallbackFullName,
           'work_email': cleanEmail ?? '',
           'email': cleanEmail ?? '',
+          if (appUserPhone != null && appUserPhone.isNotEmpty) 'phone': appUserPhone,
+          'role': resolvedRole ?? 'EMPLOYEE',
           'status': 'ACTIVE',
           'employment_status': 'ACTIVE',
           'employment_type': 'FULL_TIME',
@@ -286,19 +357,22 @@ class EmployeeIdentityResolver {
           'profile': {
             'personal_email': cleanEmail ?? '',
             'work_email': cleanEmail ?? '',
-            'display_name': fullName,
+            'display_name': fallbackFullName,
+            if (appUserPhone != null && appUserPhone.isNotEmpty) 'phone': appUserPhone,
           },
           'employment': {
-            'designation_title': 'Team Member',
-            'department_name': 'General',
+            'designation_title': resolvedRole == 'HR_HEAD' ? 'HR Head' : 'Team Member',
+            'department_name': resolvedRole == 'HR_HEAD' ? 'Human Resource' : 'General',
             'shift_name': 'General Shift',
             'shift_start_time': '09:00:00',
             'shift_end_time': '18:00:00',
           },
         };
 
-        // Try to persist this profile to Supabase in the background
-        _tryPersistProvisionedEmployee(client, empRecord, authUid, cleanEmail);
+        // Try to persist this profile to Supabase in the background (skip if user_profile has no employee_id, e.g. HR/Admin)
+        if (appUserRowId == null) {
+          _tryPersistProvisionedEmployee(client, empRecord, authUid, cleanEmail);
+        }
       }
 
       final resolvedEmployeeUuid = empRecord['id']?.toString() ?? candidateEmployeeUuid ?? authUid;
@@ -430,15 +504,33 @@ class EmployeeIdentityResolver {
           (() async {
             try {
               final orgRow = await withTimeout(
-                client.from('organizations').select('id, name, logo_url').eq('id', orgId).maybeSingle(),
+                client
+                    .from('organizations')
+                    .select('id, name, display_name, legal_name, plan, logo_url, mobile_punch_enabled, allow_mobile_checkin, allow_mobile_checkout, attendance_mode')
+                    .eq('id', orgId)
+                    .maybeSingle(),
                 timeout: fastTimeout,
               );
               if (orgRow != null) {
-                empRecord!['organization_name'] = orgRow['name'] ?? empRecord['organization_name'];
-                empRecord['company_name'] ??= orgRow['name'];
+                final resolvedOrgName = orgRow['display_name'] ?? orgRow['name'] ?? orgRow['legal_name'];
+                empRecord!['organization_name'] = resolvedOrgName ?? empRecord['organization_name'];
+                empRecord['company_name'] ??= resolvedOrgName;
                 empRecord['organization'] = orgRow;
                 if (orgRow['logo_url'] != null && orgRow['logo_url'].toString().isNotEmpty) {
                   empRecord['company_logo_url'] = orgRow['logo_url'].toString();
+                }
+                if (orgRow['allow_mobile_checkin'] is bool) {
+                  empRecord['allow_mobile_checkin'] = orgRow['allow_mobile_checkin'];
+                } else if (orgRow['mobile_punch_enabled'] is bool) {
+                  empRecord['allow_mobile_checkin'] = orgRow['mobile_punch_enabled'];
+                }
+                if (orgRow['allow_mobile_checkout'] is bool) {
+                  empRecord['allow_mobile_checkout'] = orgRow['allow_mobile_checkout'];
+                } else if (orgRow['mobile_punch_enabled'] is bool) {
+                  empRecord['allow_mobile_checkout'] = orgRow['mobile_punch_enabled'];
+                }
+                if (orgRow['attendance_mode'] != null) {
+                  empRecord['attendance_mode'] = orgRow['attendance_mode'];
                 }
               }
             } catch (_) {}
@@ -726,6 +818,14 @@ class EmployeeIdentityResolver {
       ]);
 
       // ── 11. Construct Canonical UserModel ───────────────────────────────
+      if (!usedCachedIdentity && empRecord['employee_code']?.toString().startsWith('EMP-') != true) {
+        AppCacheService.saveIdentityCache(
+          authUid: authUid,
+          empRecord: empRecord,
+          role: resolvedRole ?? 'EMPLOYEE',
+        );
+      }
+
       final userModel = EmployeeProfileMapper.fromEmployeesRow(
         empRecord,
         authEmail: cleanEmail,

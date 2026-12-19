@@ -1,3 +1,4 @@
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/config/supabase_config.dart';
 import '../../core/services/attendance_time_service.dart';
@@ -60,7 +61,37 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
   /// Fetch the authoritative attendance_daily and attendance_events record for today.
   Future<Map<String, dynamic>?> getTodayAttendance(String employeeId) async {
     try {
-      final user = UserService.instance.currentUser;
+      // Ensure valid, non-expired Supabase JWT before calling authenticated RPCs
+    try {
+      var sess = _client.auth.currentSession;
+      if (sess == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final recovered = await _client.auth.recoverSession(rawToken).timeout(const Duration(seconds: 6));
+          sess = recovered.session;
+        }
+      } else if (sess.isExpired) {
+        final refreshed = await _client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        sess = refreshed.session;
+      }
+      if (sess == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    } on AuthException {
+      await UserService.instance.clearUser(explicitLogout: false);
+      throw Exception('Your login session expired. Please sign in again.');
+    } catch (e) {
+      if (e.toString().contains('login session expired')) rethrow;
+      if (_client.auth.currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    }
+
+    final user = UserService.instance.currentUser;
       final targetId = employeeId.trim().isNotEmpty
           ? employeeId.trim()
           : (user.employeeUuid?.isNotEmpty == true
@@ -278,7 +309,7 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
                 .from('leave_requests')
                 .select('id, status, reason, start_date, end_date')
                 .inFilter('employee_id', candidateEmpIds)
-                .inFilter('status', ['APPROVED', 'approved', 'Approved', 'PENDING', 'pending'])
+                .inFilter('status', ['APPROVED', 'PENDING'])
                 .lte('start_date', todayDate)
                 .gte('end_date', todayDate)
                 .limit(1),
@@ -337,6 +368,36 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
     CompanyShift? selectedShift,
     bool resolveActiveBreak = false,
   }) async {
+    // Ensure valid, non-expired Supabase JWT before calling authenticated RPCs
+    try {
+      var sess = _client.auth.currentSession;
+      if (sess == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final recovered = await _client.auth.recoverSession(rawToken).timeout(const Duration(seconds: 6));
+          sess = recovered.session;
+        }
+      } else if (sess.isExpired) {
+        final refreshed = await _client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        sess = refreshed.session;
+      }
+      if (sess == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    } on AuthException {
+      await UserService.instance.clearUser(explicitLogout: false);
+      throw Exception('Your login session expired. Please sign in again.');
+    } catch (e) {
+      if (e.toString().contains('login session expired')) rethrow;
+      if (_client.auth.currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    }
+
     final user = UserService.instance.currentUser;
     final employeeUuid = user.dataId;
 
@@ -408,11 +469,17 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
       } catch (rpcErr) {
         secureLog('[ATTENDANCE][RPC] Exception during GPS attendance validation: $rpcErr');
         final errStr = rpcErr.toString();
-        if (errStr.contains('ACTIVE_BREAK_EXISTS') || errStr.contains('No active check-in found')) {
+        final lowerErr = errStr.toLowerCase();
+        if (lowerErr.contains('active_break_exists') ||
+            lowerErr.contains('no active check-in found') ||
+            lowerErr.contains('already checked in') ||
+            lowerErr.contains('check-in blocked') ||
+            lowerErr.contains('unauthorized') ||
+            lowerErr.contains('not linked')) {
           final cleanMsg = errStr.replaceAll(RegExp(r'^(Exception:|PostgrestException\(message:\s*|\))'), '').trim();
           throw Exception(cleanMsg.isNotEmpty ? cleanMsg : errStr);
         }
-        // Fall back to direct table insert below so user checkout is NEVER blocked
+        // Fall back to direct table insert below only for transient RPC transport issues
         secureLog('[ATTENDANCE][FALLBACK] Falling back to direct attendance punch insert');
       }
     }
@@ -518,7 +585,8 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
       );
       secureLog('[ATTENDANCE][LEDGER] employee=${user.employeeId} first_in=$firstIn last_out=$lastOut worked=${netMinutes}m status=PRESENT');
     } catch (e) {
-      secureLog('[ATTENDANCE][LEDGER] attendance_daily upsert notice: $e');
+      secureLog('[ATTENDANCE][LEDGER] attendance_daily upsert failed: $e');
+      throw Exception('Failed to save attendance record. Please sign in again and retry.');
     }
 
     // 4. Broadcast Realtime Outbox Event for cross-platform instant mesh update
@@ -561,7 +629,37 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
       final totalDaysInMonth = DateTime(y, m + 1, 0).day;
       final todayDateStr = '${nowIST.year}-${nowIST.month.toString().padLeft(2, '0')}-${nowIST.day.toString().padLeft(2, '0')}';
 
-      final user = UserService.instance.currentUser;
+      // Ensure valid, non-expired Supabase JWT before calling authenticated RPCs
+    try {
+      var sess = _client.auth.currentSession;
+      if (sess == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final recovered = await _client.auth.recoverSession(rawToken).timeout(const Duration(seconds: 6));
+          sess = recovered.session;
+        }
+      } else if (sess.isExpired) {
+        final refreshed = await _client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        sess = refreshed.session;
+      }
+      if (sess == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    } on AuthException {
+      await UserService.instance.clearUser(explicitLogout: false);
+      throw Exception('Your login session expired. Please sign in again.');
+    } catch (e) {
+      if (e.toString().contains('login session expired')) rethrow;
+      if (_client.auth.currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    }
+
+    final user = UserService.instance.currentUser;
       final targetId = user.resolvedEmployeeId.isNotEmpty ? user.resolvedEmployeeId : employeeId;
 
       final candidateEmpIds = <String>{
@@ -984,7 +1082,37 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
     try {
       if (!SupabaseConfig.isConfigured) return [];
 
-      final user = UserService.instance.currentUser;
+      // Ensure valid, non-expired Supabase JWT before calling authenticated RPCs
+    try {
+      var sess = _client.auth.currentSession;
+      if (sess == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final recovered = await _client.auth.recoverSession(rawToken).timeout(const Duration(seconds: 6));
+          sess = recovered.session;
+        }
+      } else if (sess.isExpired) {
+        final refreshed = await _client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        sess = refreshed.session;
+      }
+      if (sess == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    } on AuthException {
+      await UserService.instance.clearUser(explicitLogout: false);
+      throw Exception('Your login session expired. Please sign in again.');
+    } catch (e) {
+      if (e.toString().contains('login session expired')) rethrow;
+      if (_client.auth.currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    }
+
+    final user = UserService.instance.currentUser;
       final targetId = user.dataId.isNotEmpty ? user.dataId : employeeId;
 
       List<RegularizationRequestModel> requests = [];
@@ -1074,20 +1202,65 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
   ) async {
     try {
       if (SupabaseConfig.isConfigured) {
-        final user = UserService.instance.currentUser;
+        // Ensure valid, non-expired Supabase JWT before calling authenticated RPCs
+    try {
+      var sess = _client.auth.currentSession;
+      if (sess == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final recovered = await _client.auth.recoverSession(rawToken).timeout(const Duration(seconds: 6));
+          sess = recovered.session;
+        }
+      } else if (sess.isExpired) {
+        final refreshed = await _client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        sess = refreshed.session;
+      }
+      if (sess == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    } on AuthException {
+      await UserService.instance.clearUser(explicitLogout: false);
+      throw Exception('Your login session expired. Please sign in again.');
+    } catch (e) {
+      if (e.toString().contains('login session expired')) rethrow;
+      if (_client.auth.currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    }
+
+    final user = UserService.instance.currentUser;
         final tenantId = user.tenantId.isNotEmpty
             ? user.tenantId
-            : (user.companyId.isNotEmpty ? user.companyId : '0c621892-e938-4707-9957-13534ea32c19');
+            : user.companyId;
+        if (tenantId.isEmpty || user.resolvedEmployeeId.isEmpty) {
+          throw StateError('Authenticated organization or employee context is missing.');
+        }
         final nowStr = DateTime.now().toIso8601String();
         final dateStr = request.date.toIso8601String().split('T')[0];
 
-        // Format requested check in/out as ISO timestamptz
-        String rawIn = request.requestedInTime.trim();
-        String rawOut = request.requestedOutTime.trim();
-        if (rawIn.length == 5) rawIn = '$rawIn:00';
-        if (rawOut.length == 5) rawOut = '$rawOut:00';
-        final checkInIso = rawIn.isNotEmpty ? '${dateStr}T$rawIn.000Z' : null;
-        final checkOutIso = rawOut.isNotEmpty ? '${dateStr}T$rawOut.000Z' : null;
+        // Normalize 12h ("09:30 AM") or 24h ("09:30" / "09:30:00") into valid IST ISO timestamptz
+        String? toIstIso(String raw) {
+          final v = raw.trim();
+          if (v.isEmpty) return null;
+          final ampmMatch = RegExp(r'^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$', caseSensitive: false).firstMatch(v);
+          if (ampmMatch != null) {
+            int h = int.parse(ampmMatch.group(1)!);
+            final m = ampmMatch.group(2)!;
+            final s = ampmMatch.group(3) ?? '00';
+            final p = ampmMatch.group(4)!.toUpperCase();
+            if (p == 'PM' && h < 12) h += 12;
+            if (p == 'AM' && h == 12) h = 0;
+            return '${dateStr}T${h.toString().padLeft(2, '0')}:$m:$s+05:30';
+          }
+          final t24 = v.length == 5 ? '$v:00' : v;
+          return '${dateStr}T$t24+05:30';
+        }
+        final checkInIso = toIstIso(request.requestedInTime);
+        final checkOutIso = toIstIso(request.requestedOutTime);
 
         // 0. Safeguard: Prevent duplicate pending regularization requests for same employee & date
         try {
@@ -1259,7 +1432,37 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
     try {
       if (!SupabaseConfig.isConfigured) return [];
 
-      final user = UserService.instance.currentUser;
+      // Ensure valid, non-expired Supabase JWT before calling authenticated RPCs
+    try {
+      var sess = _client.auth.currentSession;
+      if (sess == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final recovered = await _client.auth.recoverSession(rawToken).timeout(const Duration(seconds: 6));
+          sess = recovered.session;
+        }
+      } else if (sess.isExpired) {
+        final refreshed = await _client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        sess = refreshed.session;
+      }
+      if (sess == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    } on AuthException {
+      await UserService.instance.clearUser(explicitLogout: false);
+      throw Exception('Your login session expired. Please sign in again.');
+    } catch (e) {
+      if (e.toString().contains('login session expired')) rethrow;
+      if (_client.auth.currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    }
+
+    final user = UserService.instance.currentUser;
       final targetId = user.dataId.isNotEmpty ? user.dataId : employeeId;
       final targetCode = user.employeeId;
 
@@ -1376,7 +1579,37 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
     try {
       if (!SupabaseConfig.isConfigured) return [];
 
-      final user = UserService.instance.currentUser;
+      // Ensure valid, non-expired Supabase JWT before calling authenticated RPCs
+    try {
+      var sess = _client.auth.currentSession;
+      if (sess == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          final recovered = await _client.auth.recoverSession(rawToken).timeout(const Duration(seconds: 6));
+          sess = recovered.session;
+        }
+      } else if (sess.isExpired) {
+        final refreshed = await _client.auth.refreshSession().timeout(const Duration(seconds: 6));
+        sess = refreshed.session;
+      }
+      if (sess == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    } on AuthException {
+      await UserService.instance.clearUser(explicitLogout: false);
+      throw Exception('Your login session expired. Please sign in again.');
+    } catch (e) {
+      if (e.toString().contains('login session expired')) rethrow;
+      if (_client.auth.currentSession == null) {
+        await UserService.instance.clearUser(explicitLogout: false);
+        throw Exception('Your login session expired. Please sign in again.');
+      }
+    }
+
+    final user = UserService.instance.currentUser;
       final targetId = user.dataId.isNotEmpty ? user.dataId : employeeId;
       final targetCode = user.employeeId;
 

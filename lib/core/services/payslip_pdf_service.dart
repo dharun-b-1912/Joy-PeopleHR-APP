@@ -22,25 +22,44 @@ class PayslipPdfService {
             : 'Employee');
     final fileName = "Payslip_${cleanMonth}_$empCode.pdf";
 
-    // 1. Try authoritative signed storage URL if storage_path is present
-    if (payslip.pdfUrl.isNotEmpty && SupabaseConfig.isConfigured) {
+    // 1. Try authoritative signed storage URL or backend proxy if storage_path is present
+    if (payslip.pdfUrl.isNotEmpty) {
+      if (SupabaseConfig.isConfigured) {
+        try {
+          String downloadUrl = payslip.pdfUrl;
+          if (!downloadUrl.startsWith('http')) {
+            final res = await Supabase.instance.client.storage
+                .from('payslips')
+                .createSignedUrl(payslip.pdfUrl, 300);
+            downloadUrl = res;
+          }
+          if (downloadUrl.isNotEmpty) {
+            final ok = await FileDownloadService.downloadFromUrl(
+              url: downloadUrl,
+              fileName: fileName,
+            );
+            if (ok) return true;
+          }
+        } catch (e) {
+          secureLog('[PayslipPdfService] Direct storage download notice: $e');
+        }
+      }
+
+      // 1b. Backend authoritative PDF proxy fallback (handles private bucket RLS seamlessly)
       try {
-        String downloadUrl = payslip.pdfUrl;
-        if (!downloadUrl.startsWith('http')) {
-          final res = await Supabase.instance.client.storage
-              .from('payslips')
-              .createSignedUrl(payslip.pdfUrl, 300);
-          downloadUrl = res;
-        }
-        if (downloadUrl.isNotEmpty) {
-          final ok = await FileDownloadService.downloadFromUrl(
-            url: downloadUrl,
-            fileName: fileName,
-          );
-          if (ok) return true;
-        }
+        final orgId = user?.organizationId ?? '';
+        final proxyUrl =
+            'https://app.joypeoplehr.com/api/payroll/payslip-pdf'
+            '?payslip_id=${Uri.encodeComponent(payslip.id)}'
+            '&organization_id=${Uri.encodeComponent(orgId)}'
+            '&storage_path=${Uri.encodeComponent(payslip.pdfUrl)}';
+        final ok = await FileDownloadService.downloadFromUrl(
+          url: proxyUrl,
+          fileName: fileName,
+        );
+        if (ok) return true;
       } catch (e) {
-        secureLog('[PayslipPdfService] Direct storage download notice: $e');
+        secureLog('[PayslipPdfService] Backend PDF proxy notice: $e');
       }
     }
 

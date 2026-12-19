@@ -66,13 +66,21 @@ class NotificationRealtimeService with WidgetsBindingObserver {
 
       _channel = client.channel(channelName);
 
-      // 1. Listen to notification_events (canonical notifications & announcements)
+      // 1. Listen to notification_events (strictly scoped to current user & org)
       _channel?.onPostgresChanges(
         event: PostgresChangeEvent.all,
         schema: 'public',
         table: 'notification_events',
         callback: (PostgresChangePayload payload) {
-          secureLog('[NOTIFICATION] realtime event on notification_events: ${payload.eventType}');
+          final rec = payload.newRecord.isNotEmpty ? payload.newRecord : payload.oldRecord;
+          final user = UserService.instance.currentUser;
+          final userOrg = (user.organizationId ?? user.companyId).trim();
+          final recOrg = rec['organization_id']?.toString().trim() ?? '';
+          final recUser = rec['recipient_user_id']?.toString().trim() ?? '';
+          if (userOrg.isNotEmpty && recOrg.isNotEmpty && recOrg != userOrg) return;
+          if (recUser.isNotEmpty && recUser != (authUid ?? '') && recUser != targetId) return;
+          if (recUser.isEmpty && (userOrg.isEmpty || recOrg != userOrg)) return;
+          secureLog('[NOTIFICATION] scoped realtime event on notification_events: ${payload.eventType}');
           _reconcile();
         },
       );
@@ -82,8 +90,13 @@ class NotificationRealtimeService with WidgetsBindingObserver {
         event: PostgresChangeEvent.all,
         schema: 'public',
         table: 'employee_requests',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'employee_id',
+          value: targetId,
+        ),
         callback: (PostgresChangePayload payload) {
-          secureLog('[NOTIFICATION] realtime event on employee_requests: ${payload.eventType}');
+          secureLog('[NOTIFICATION] scoped realtime event on employee_requests: ${payload.eventType}');
           _reconcile();
           MoreModulesController.instance.loadAllData();
         },
@@ -94,8 +107,13 @@ class NotificationRealtimeService with WidgetsBindingObserver {
         event: PostgresChangeEvent.all,
         schema: 'public',
         table: 'employee_documents',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'employee_id',
+          value: targetId,
+        ),
         callback: (PostgresChangePayload payload) {
-          secureLog('[NOTIFICATION] realtime event on employee_documents: ${payload.eventType}');
+          secureLog('[NOTIFICATION] scoped realtime event on employee_documents: ${payload.eventType}');
           _reconcile();
           MoreModulesController.instance.loadAllData();
         },
@@ -106,8 +124,13 @@ class NotificationRealtimeService with WidgetsBindingObserver {
         event: PostgresChangeEvent.all,
         schema: 'public',
         table: 'payslips',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'employee_id',
+          value: targetId,
+        ),
         callback: (PostgresChangePayload payload) {
-          secureLog('[NOTIFICATION] realtime event on payslips: ${payload.eventType}');
+          secureLog('[NOTIFICATION] scoped realtime event on payslips: ${payload.eventType}');
           _reconcile();
           MoreModulesController.instance.loadAllData();
         },

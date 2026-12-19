@@ -8,6 +8,7 @@ import '../../../../core/controllers/employee_controller.dart';
 import '../../../../core/services/attendance_service.dart';
 import '../../../../core/services/location_service.dart';
 import '../../../../core/services/shift_tracking_service.dart';
+import '../../../../core/services/tenant_entitlement_service.dart';
 import '../../../../core/services/user_service.dart';
 import '../../../../core/theme/klarna_tokens.dart';
 import '../../../../models/app_services_catalog.dart';
@@ -18,6 +19,7 @@ import '../../../../widgets/core/app_card.dart';
 import '../../../../widgets/core/avatar_image_helper.dart';
 import '../../../../widgets/core/status_chip.dart';
 import '../../attendance/dialogs/regularization_modal.dart';
+import '../../attendance/dialogs/on_duty_modal.dart';
 import '../../claims/screens/expense_claims_screen.dart';
 import '../../helpdesk/screens/helpdesk_screen.dart';
 import '../../leave/dialogs/apply_leave_modal.dart';
@@ -148,11 +150,16 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
       }
     });
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
       LocationService.instance.evaluateLiveLocation();
       AttendanceService.instance.fetchTodayAttendance();
-      ShiftTrackingService.instance.syncCurrentDeviceLocation();
-      ShiftTrackingService.instance.startShiftTracking();
+      await TenantEntitlementService.instance.syncFromSupabase();
+      if (TenantEntitlementService.instance.isFleetTrackingEnabled) {
+        ShiftTrackingService.instance.syncCurrentDeviceLocation();
+        ShiftTrackingService.instance.startShiftTracking();
+      } else {
+        ShiftTrackingService.instance.stopShiftTracking();
+      }
       _checkNotificationPermission();
       MoreModulesController.instance.loadAllData();
       SupabaseEmployeeRepository().getCurrentEmployee();
@@ -177,7 +184,9 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
       _checkNotificationPermission();
       LocationService.instance.resumeTracking();
       AttendanceService.instance.fetchTodayAttendance();
-      ShiftTrackingService.instance.syncCurrentDeviceLocation();
+      if (TenantEntitlementService.instance.isFleetTrackingEnabled) {
+        ShiftTrackingService.instance.syncCurrentDeviceLocation();
+      }
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       LocationService.instance.pauseTracking();
     }
@@ -230,7 +239,9 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
                     overflow: TextOverflow.ellipsis,
                   ),
                   Text(
-                    "You are inside the attendance zone. Ready to clock in.",
+                    (currentUser.isBiometricPunchOnly || !currentUser.isMobileCheckInAllowed)
+                        ? "You are inside the attendance zone. Please punch on Biometric Terminal."
+                        : "You are inside the attendance zone. Ready to clock in.",
                     style: AppTypography.overline.copyWith(
                       color: Colors.white.withValues(alpha: 0.85),
                       fontSize: 10.5,
@@ -241,11 +252,13 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
             ),
           ],
         ),
-        action: SnackBarAction(
-          label: "Check In",
-          textColor: AppColors.primaryAccent,
-          onPressed: _handleCheckIn,
-        ),
+        action: (currentUser.isBiometricPunchOnly || !currentUser.isMobileCheckInAllowed)
+            ? null
+            : SnackBarAction(
+                label: "Check In",
+                textColor: AppColors.primaryAccent,
+                onPressed: _handleCheckIn,
+              ),
         backgroundColor: AppColors.primary,
         duration: const Duration(seconds: 6),
         behavior: SnackBarBehavior.floating,
@@ -383,7 +396,61 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
     return refreshedStatus.templateStatus == 'ACTIVE';
   }
 
+  void _showBiometricEnforcementNotice({required bool isCheckOut}) {
+    final orgName = currentUser.companyName?.isNotEmpty == true
+        ? currentUser.companyName!
+        : 'Your organization';
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        backgroundColor: Colors.white,
+        title: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF3C7),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Icon(
+                CupertinoIcons.lock_shield_fill,
+                color: Color(0xFFD97706),
+                size: 24,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                "Biometric Punch Only",
+                style: AppTypography.titleMedium.copyWith(fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          "$orgName requires shift ${isCheckOut ? 'check-out' : 'check-in'} to be recorded directly on the physical Biometric Terminal.\n\nIn-app mobile ${isCheckOut ? 'check-out' : 'check-in'} is disabled for your organization to ensure accurate attendance records.",
+          style: AppTypography.bodyRegular.copyWith(height: 1.4),
+        ),
+        actions: [
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text("Understood", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _handleCheckIn() async {
+    if (currentUser.isBiometricPunchOnly || !currentUser.isMobileCheckInAllowed) {
+      _showBiometricEnforcementNotice(isCheckOut: false);
+      return;
+    }
     if (AttendanceService.instance.isProcessing) return;
     if (AttendanceService.instance.session.isCheckedIn) return;
 
@@ -608,6 +675,10 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
   }
 
   Future<void> _handleCheckOut() async {
+    if (currentUser.isBiometricPunchOnly || !currentUser.isMobileCheckOutAllowed) {
+      _showBiometricEnforcementNotice(isCheckOut: true);
+      return;
+    }
     if (AttendanceService.instance.isProcessing) return;
 
     if (!mounted) return;
@@ -1105,6 +1176,12 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
     if (_isRefreshingHome) return;
     _isRefreshingHome = true;
     try {
+      // If identity previously fell back to Guest or synthesized EMP-xxxx, recover canonical profile first
+      final cur = UserService.instance.currentUser;
+      if (cur.name == 'Guest' || cur.employeeId.isEmpty || cur.employeeId.startsWith('EMP-')) {
+        await SupabaseEmployeeRepository().getCurrentEmployee();
+      }
+
       // Prioritize high-impact UI elements immediately so pull-to-refresh is instant
       await Future.wait([
         AttendanceService.instance.fetchTodayAttendance(),
@@ -1130,7 +1207,10 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
 
   @override
   Widget build(BuildContext context) {
-    final double topSafeArea = MediaQuery.of(context).padding.top + 16;
+    final double statusBarHeight = MediaQuery.viewPaddingOf(context).top > 0
+        ? MediaQuery.viewPaddingOf(context).top
+        : (MediaQuery.paddingOf(context).top > 0 ? MediaQuery.paddingOf(context).top : 32.0);
+    final double topSafeArea = statusBarHeight + 14;
     final locationResult = LocationService.instance.currentResult;
     final attendanceSession = AttendanceService.instance.session;
     final isCheckedIn = attendanceSession.isCheckedIn;
@@ -1181,7 +1261,9 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            currentUser.firstName,
+                            (currentUser.firstName.trim().isEmpty || currentUser.firstName == 'Guest')
+                                ? ''
+                                : currentUser.firstName,
                             style: AppTypography.displayHeader,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -1650,52 +1732,88 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
                                      ),
                                    )
                                 else if (locationResult.isInside)
-                                  GestureDetector(
-                                    onTap: AttendanceService.instance.isProcessing ? null : _handleCheckIn,
-                                    child: Container(
-                                      width: double.infinity,
-                                      padding: const EdgeInsets.symmetric(vertical: 9),
-                                      decoration: BoxDecoration(
-                                        color: AppColors.primary,
-                                        borderRadius: AppRadius.borderPill,
-                                        boxShadow: AppShadows.pillDark,
-                                      ),
-                                      child: Center(
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            if (AttendanceService.instance.isProcessing) ...[
-                                              const SizedBox(
-                                                width: 13,
-                                                height: 13,
-                                                child: CircularProgressIndicator(
-                                                  strokeWidth: 2,
-                                                  color: Colors.white,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 6),
-                                            ] else ...[
-                                              const Icon(
-                                                CupertinoIcons.checkmark_circle_fill,
-                                                size: 14,
-                                                color: Colors.white,
-                                              ),
-                                              const SizedBox(width: 5),
-                                            ],
-                                            Text(
-                                              AttendanceService.instance.isProcessing
-                                                  ? "Checking In..."
-                                                  : "Check In Now",
-                                              style: AppTypography.caption.copyWith(
-                                                fontWeight: FontWeight.w800,
-                                                color: Colors.white,
+                                  (currentUser.isBiometricPunchOnly || !currentUser.isMobileCheckInAllowed)
+                                      ? GestureDetector(
+                                          onTap: () => _showBiometricEnforcementNotice(isCheckOut: false),
+                                          child: Container(
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.symmetric(vertical: 9),
+                                            decoration: BoxDecoration(
+                                              color: AppColors.slateBg,
+                                              borderRadius: AppRadius.borderPill,
+                                              border: Border.all(
+                                                color: AppColors.borderLight,
+                                                width: 1,
                                               ),
                                             ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  )
+                                            child: Center(
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  const Icon(
+                                                    CupertinoIcons.lock_fill,
+                                                    size: 14,
+                                                    color: AppColors.textSecondary,
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Text(
+                                                    "Biometric Terminal Only",
+                                                    style: AppTypography.caption.copyWith(
+                                                      fontWeight: FontWeight.w800,
+                                                      color: AppColors.textSecondary,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        )
+                                      : GestureDetector(
+                                          onTap: AttendanceService.instance.isProcessing ? null : _handleCheckIn,
+                                          child: Container(
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.symmetric(vertical: 9),
+                                            decoration: BoxDecoration(
+                                              color: AppColors.primary,
+                                              borderRadius: AppRadius.borderPill,
+                                              boxShadow: AppShadows.pillDark,
+                                            ),
+                                            child: Center(
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  if (AttendanceService.instance.isProcessing) ...[
+                                                    const SizedBox(
+                                                      width: 13,
+                                                      height: 13,
+                                                      child: CircularProgressIndicator(
+                                                        strokeWidth: 2,
+                                                        color: Colors.white,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 6),
+                                                  ] else ...[
+                                                    const Icon(
+                                                      CupertinoIcons.checkmark_circle_fill,
+                                                      size: 14,
+                                                      color: Colors.white,
+                                                    ),
+                                                    const SizedBox(width: 5),
+                                                  ],
+                                                  Text(
+                                                    AttendanceService.instance.isProcessing
+                                                        ? "Checking In..."
+                                                        : "Check In Now",
+                                                    style: AppTypography.caption.copyWith(
+                                                      fontWeight: FontWeight.w800,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        )
                                 else
                                   Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -1879,51 +1997,87 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
                               ),
                               AppSpacing.gapSM,
                               isCheckedIn
-                                  ? GestureDetector(
-                                      onTap: AttendanceService.instance.isProcessing ? null : _handleCheckOut,
-                                      child: Container(
-                                        width: double.infinity,
-                                        padding: const EdgeInsets.symmetric(vertical: 8),
-                                        decoration: BoxDecoration(
-                                          color: AppColors.mintBg,
-                                          borderRadius: AppRadius.borderPill,
-                                        ),
-                                        child: Center(
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              if (AttendanceService.instance.isProcessing) ...[
-                                                const SizedBox(
-                                                  width: 14,
-                                                  height: 14,
-                                                  child: CircularProgressIndicator(
-                                                    strokeWidth: 2,
-                                                    color: AppColors.mintFg,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 6),
-                                              ] else ...[
-                                                const Icon(
-                                                  CupertinoIcons.checkmark_alt_circle_fill,
-                                                  size: 14,
-                                                  color: AppColors.mintFg,
-                                                ),
-                                                const SizedBox(width: 4),
-                                              ],
-                                              Text(
-                                                AttendanceService.instance.isProcessing
-                                                    ? "Checking out..."
-                                                    : "Check-out",
-                                                style: AppTypography.caption.copyWith(
-                                                  fontWeight: FontWeight.w800,
-                                                  color: AppColors.mintFg,
-                                                ),
+                                  ? ((currentUser.isBiometricPunchOnly || !currentUser.isMobileCheckOutAllowed)
+                                      ? GestureDetector(
+                                          onTap: () => _showBiometricEnforcementNotice(isCheckOut: true),
+                                          child: Container(
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.symmetric(vertical: 8),
+                                            decoration: BoxDecoration(
+                                              color: Colors.white.withValues(alpha: 0.12),
+                                              borderRadius: AppRadius.borderPill,
+                                              border: Border.all(
+                                                color: Colors.white.withValues(alpha: 0.25),
+                                                width: 1,
                                               ),
-                                            ],
+                                            ),
+                                            child: Center(
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  const Icon(
+                                                    CupertinoIcons.lock_fill,
+                                                    size: 13,
+                                                    color: AppColors.textOnDarkMuted,
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Text(
+                                                    "Biometric Only",
+                                                    style: AppTypography.caption.copyWith(
+                                                      fontWeight: FontWeight.w700,
+                                                      color: AppColors.textOnDarkMuted,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
                                           ),
-                                        ),
-                                      ),
-                                    )
+                                        )
+                                      : GestureDetector(
+                                          onTap: AttendanceService.instance.isProcessing ? null : _handleCheckOut,
+                                          child: Container(
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.symmetric(vertical: 8),
+                                            decoration: BoxDecoration(
+                                              color: AppColors.mintBg,
+                                              borderRadius: AppRadius.borderPill,
+                                            ),
+                                            child: Center(
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  if (AttendanceService.instance.isProcessing) ...[
+                                                    const SizedBox(
+                                                      width: 14,
+                                                      height: 14,
+                                                      child: CircularProgressIndicator(
+                                                        strokeWidth: 2,
+                                                        color: AppColors.mintFg,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 6),
+                                                  ] else ...[
+                                                    const Icon(
+                                                      CupertinoIcons.checkmark_alt_circle_fill,
+                                                      size: 14,
+                                                      color: AppColors.mintFg,
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                  ],
+                                                  Text(
+                                                    AttendanceService.instance.isProcessing
+                                                        ? "Checking out..."
+                                                        : "Check-out",
+                                                    style: AppTypography.caption.copyWith(
+                                                      fontWeight: FontWeight.w800,
+                                                      color: AppColors.mintFg,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ))
                                   : Container(
                                       width: double.infinity,
                                       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -2069,6 +2223,9 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
                             switch (tile.id) {
                               case "regularize":
                                 showRegularizationModal(context);
+                                break;
+                              case "on_duty":
+                                showOnDutyModal(context);
                                 break;
                               case "apply_leave":
                                 showApplyLeaveModal(context);

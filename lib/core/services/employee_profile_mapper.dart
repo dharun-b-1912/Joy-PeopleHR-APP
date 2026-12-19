@@ -342,6 +342,13 @@ class EmployeeProfileMapper {
           ? (emp['face_attendance_enabled'] as bool)
           : (emp['face_attendance_enabled']?.toString().toLowerCase() != 'false'),
       faceAttendanceExemptionReason: _s(emp['face_attendance_exemption_reason']),
+      allowMobileCheckIn: emp['allow_mobile_checkin'] is bool
+          ? (emp['allow_mobile_checkin'] as bool)
+          : (emp['allow_mobile_checkin']?.toString().toLowerCase() != 'false'),
+      allowMobileCheckOut: emp['allow_mobile_checkout'] is bool
+          ? (emp['allow_mobile_checkout'] as bool)
+          : (emp['allow_mobile_checkout']?.toString().toLowerCase() != 'false'),
+      attendanceMode: _first(emp, profile, ['attendance_mode']) ?? 'HYBRID',
     );
   }
 

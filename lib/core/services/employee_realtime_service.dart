@@ -157,6 +157,9 @@ class EmployeeRealtimeService with WidgetsBindingObserver {
         schema: 'public',
         table: 'work_locations',
         callback: (PostgresChangePayload payload) {
+          final userOrg = (UserService.instance.currentUser.organizationId ?? UserService.instance.currentUser.companyId).trim();
+          final recOrg = (payload.newRecord['organization_id'] ?? payload.oldRecord['organization_id'])?.toString().trim() ?? '';
+          if (userOrg.isNotEmpty && recOrg.isNotEmpty && recOrg != userOrg) return;
           secureLog('[REALTIME] work_locations change event received');
           reconcile();
           LocationService.instance.refreshLocationsAndEvaluate();
@@ -205,6 +208,9 @@ class EmployeeRealtimeService with WidgetsBindingObserver {
         schema: 'public',
         table: 'shifts',
         callback: (PostgresChangePayload payload) {
+          final userOrg = (UserService.instance.currentUser.organizationId ?? UserService.instance.currentUser.companyId).trim();
+          final recOrg = (payload.newRecord['organization_id'] ?? payload.oldRecord['organization_id'])?.toString().trim() ?? '';
+          if (userOrg.isNotEmpty && recOrg.isNotEmpty && recOrg != userOrg) return;
           secureLog('[REALTIME] shifts table change event received');
           reconcile();
         },
@@ -366,24 +372,42 @@ class EmployeeRealtimeService with WidgetsBindingObserver {
         },
       );
 
-      // Scoped Postgres change listener: ALL events on notification_events (Announcements & Alerts)
+      // Scoped Postgres change listener: notification_events strictly scoped to current user & org
       channel.onPostgresChanges(
         event: PostgresChangeEvent.all,
         schema: 'public',
         table: 'notification_events',
         callback: (PostgresChangePayload payload) {
-          final isAnnouncement = payload.newRecord['recipient_user_id'] == null;
-          final title = payload.newRecord['title'] ?? (isAnnouncement ? 'Company Announcement 📢' : 'Notification 🔔');
-          final rawMsg = payload.newRecord['message'] ?? payload.newRecord['body'];
+          final rec = payload.newRecord.isNotEmpty ? payload.newRecord : payload.oldRecord;
+          final authUid = Supabase.instance.client.auth.currentUser?.id.trim() ?? '';
+          final userOrg = (UserService.instance.currentUser.organizationId ?? UserService.instance.currentUser.companyId).trim();
+          final recOrg = rec['organization_id']?.toString().trim() ?? '';
+          final recUser = rec['recipient_user_id']?.toString().trim() ?? '';
+
+          // Strict multi-tenant isolation: drop any event from another organization
+          if (userOrg.isNotEmpty && recOrg.isNotEmpty && recOrg != userOrg) return;
+
+          final isAnnouncement = recUser.isEmpty;
+          // Strict recipient isolation: drop personal notifications not addressed to this user
+          if (!isAnnouncement) {
+            final matchesUser = (authUid.isNotEmpty && recUser == authUid) || recUser == trimmedUuid;
+            if (!matchesUser) return;
+          } else {
+            // Announcements must explicitly match this user's organization
+            if (userOrg.isEmpty || recOrg != userOrg) return;
+          }
+
+          final title = rec['title'] ?? (isAnnouncement ? 'Company Announcement 📢' : 'Notification 🔔');
+          final rawMsg = rec['message'] ?? rec['body'];
           final body = (rawMsg != null && rawMsg.toString().isNotEmpty)
               ? rawMsg.toString()
               : 'You have a new update from JOY PeopleHR.';
-          final rawUrl = payload.newRecord['action_url'] ?? payload.newRecord['route'] ?? payload.newRecord['metadata']?['route'];
+          final rawUrl = rec['action_url'] ?? rec['route'] ?? rec['metadata']?['route'];
           final route = (rawUrl != null && rawUrl.toString().isNotEmpty)
               ? rawUrl.toString().replaceAll('/', '')
               : (isAnnouncement ? 'announcements' : 'home');
 
-          secureLog('[REALTIME] notification_events event received: $title (isAnnouncement: $isAnnouncement)');
+          secureLog('[REALTIME] scoped notification_events received: $title (isAnnouncement: $isAnnouncement)');
           NotificationController.instance.loadNotifications();
           if (isAnnouncement) {
             MoreModulesController.instance.loadAllData();
@@ -394,21 +418,28 @@ class EmployeeRealtimeService with WidgetsBindingObserver {
               body: body,
               route: route,
               data: {
-                if (payload.newRecord['id'] != null) 'id': payload.newRecord['id'].toString(),
-                if (payload.newRecord['channel'] != null) 'channel': payload.newRecord['channel'].toString(),
+                if (rec['id'] != null) 'id': rec['id'].toString(),
+                if (rec['channel'] != null) 'channel': rec['channel'].toString(),
               },
             );
           }
         },
       );
 
-      // Scoped Postgres change listener: ALL events on payslips / payroll
+      // Scoped Postgres change listener: payslips strictly scoped to this employee
       channel.onPostgresChanges(
         event: PostgresChangeEvent.all,
         schema: 'public',
         table: 'payslips',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'employee_id',
+          value: trimmedUuid,
+        ),
         callback: (PostgresChangePayload payload) {
-          secureLog('[REALTIME] payslips change event received');
+          final evEmp = payload.newRecord['employee_id']?.toString() ?? payload.oldRecord['employee_id']?.toString();
+          if (evEmp != null && evEmp != trimmedUuid) return;
+          secureLog('[REALTIME] scoped payslips change event received for $trimmedUuid');
           MoreModulesController.instance.loadAllData();
           if (payload.eventType == PostgresChangeEvent.insert || payload.eventType == PostgresChangeEvent.update) {
             final month = payload.newRecord['month_name']?.toString() ?? 'Salary';

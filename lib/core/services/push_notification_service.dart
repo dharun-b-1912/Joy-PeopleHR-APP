@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../config/supabase_config.dart';
 import '../../firebase_options.dart';
@@ -17,6 +18,24 @@ import '../utils/haptic_vibrator.dart';
 import '../utils/secure_log.dart';
 import 'local_notification_store.dart';
 import 'user_service.dart';
+
+/// In-memory timestamp cache for deduplicating repeated push notifications across isolates
+final Map<String, int> _globalNotificationDebounceMap = <String, int>{};
+
+/// Check if a notification is a duplicate within cooldown window (10 minutes)
+bool _isNotificationDebounced(String dedupKey) {
+  final now = DateTime.now().millisecondsSinceEpoch;
+  // Prune keys older than 20 minutes
+  _globalNotificationDebounceMap.removeWhere((_, time) => now - time > 20 * 60 * 1000);
+  if (_globalNotificationDebounceMap.containsKey(dedupKey)) {
+    final prev = _globalNotificationDebounceMap[dedupKey]!;
+    if (now - prev < 10 * 60 * 1000) {
+      return true; // Duplicate within 10 minutes
+    }
+  }
+  _globalNotificationDebounceMap[dedupKey] = now;
+  return false;
+}
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
@@ -27,11 +46,24 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 
   // Handle Biometric Punch and Background Shift Tracking Wake-Up Commands
   final rawAction = (message.data['action'] ?? message.data['type'] ?? '').toString().toUpperCase();
+  final bool isSilentWakeup = rawAction == 'START_SHIFT_TRACKING' ||
+      rawAction == 'BIOMETRIC_PUNCH_IN' ||
+      rawAction == 'BIOMETRIC_CHECKIN' ||
+      rawAction == 'CHECK_IN' ||
+      rawAction == 'FETCH_LOCATION' ||
+      rawAction == 'STOP_SHIFT_TRACKING' ||
+      rawAction == 'BIOMETRIC_PUNCH_OUT' ||
+      rawAction == 'CHECK_OUT' ||
+      rawAction == 'HEARTBEAT' ||
+      message.data['silent'] == 'true' ||
+      message.data['silent'] == true;
+
   if (rawAction == 'START_SHIFT_TRACKING' ||
       rawAction == 'BIOMETRIC_PUNCH_IN' ||
       rawAction == 'BIOMETRIC_CHECKIN' ||
       rawAction == 'CHECK_IN' ||
-      rawAction == 'FETCH_LOCATION') {
+      rawAction == 'FETCH_LOCATION' ||
+      rawAction == 'HEARTBEAT') {
     await _handleBackgroundLocationWakeup(message.data, isStart: true);
   } else if (rawAction == 'STOP_SHIFT_TRACKING' ||
       rawAction == 'BIOMETRIC_PUNCH_OUT' ||
@@ -39,28 +71,65 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     await _handleBackgroundLocationWakeup(message.data, isStart: false);
   }
 
-  final title = message.notification?.title ?? message.data['title'] ?? 'JOY PeopleHR';
-  final body = message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '';
-  final route = message.data['route'] ?? message.data['screen'] ?? 'home';
+  // SILENT WAKEUP ISOLATION: Never display visible notifications or populate bell tray for background/silent tasks!
+  if (isSilentWakeup) {
+    secureLog('[PushNotificationService] Silent background command executed cleanly without notification');
+    return;
+  }
 
-  // Always persist background notifications so the bell tray has them when the app is opened
+  final title = (message.notification?.title ?? message.data['title'] ?? '').toString().trim();
+  final body = (message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '').toString().trim();
+  final route = (message.data['route'] ?? message.data['screen'] ?? 'home').toString();
+
+  // GHOST NOTIFICATION FILTER: Reject empty or blank title/body alerts (prevents empty "JOY PeopleHR" alert card)
+  if (body.isEmpty || (title == 'JOY PeopleHR' && body.isEmpty) || title.isEmpty) {
+    secureLog('[PushNotificationService] Suppressed empty/ghost notification');
+    return;
+  }
+
+  // DEVELOPER TEST NOTIFICATION ISOLATION:
+  // Developers testing notifications must NEVER leak test alerts to production employees.
+  final isDevTest = message.data['is_test'] == 'true' ||
+      message.data['is_test'] == true ||
+      message.data['source'] == 'DEV_TEST' ||
+      title.toUpperCase().contains('[TEST]') ||
+      title.toUpperCase().contains('[DEBUG]') ||
+      body.toUpperCase().contains('TEST NOTIFICATION');
+
+  if (kReleaseMode && isDevTest) {
+    secureLog('[PushNotificationService] Blocked developer test notification from displaying on release build');
+    return;
+  }
+
+  // DETERMINISTIC DEDUPLICATION & DEBOUNCING:
+  final dedupKey = message.data['dedup_key'] ??
+      message.data['event_id'] ??
+      message.data['idempotency_key'] ??
+      message.data['punch_id'] ??
+      message.data['delivery_id'] ??
+      '${message.data['event'] ?? route}_${title}_$body';
+
+  if (_isNotificationDebounced(dedupKey)) {
+    secureLog('[PushNotificationService] Suppressed duplicate background alert for key: $dedupKey');
+    return;
+  }
+
+  // Always persist verified background notifications so the bell tray has them when the app is opened
   try {
     await LocalNotificationStore.instance.initialize();
-    if (title.isNotEmpty || body.isNotEmpty) {
-      await LocalNotificationStore.instance.addNotification(
-        title: title,
-        body: body,
-        route: route.toString(),
-        data: Map<String, dynamic>.from(message.data),
-      );
-    }
+    await LocalNotificationStore.instance.addNotification(
+      title: title,
+      body: body,
+      route: route,
+      data: Map<String, dynamic>.from(message.data),
+    );
   } catch (e) {
     secureLog('[PushNotificationService] Background store notice: $e');
   }
 
   // If this is a data-only push message, the Android system won't display it automatically.
   // We display it in the system notification tray using local notifications with sound and vibration.
-  if (message.notification == null && (title.isNotEmpty || body.isNotEmpty)) {
+  if (message.notification == null) {
     try {
       final localNotifications = FlutterLocalNotificationsPlugin();
       const androidInit = AndroidInitializationSettings('@drawable/ic_stat_notify');
@@ -80,7 +149,8 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       final androidImpl = localNotifications.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
       await androidImpl?.createNotificationChannel(channel);
 
-      final int notifId = (message.messageId?.hashCode ?? DateTime.now().millisecondsSinceEpoch) & 0x7FFFFFFF;
+      // Deterministic 31-bit integer ID derived from dedupKey collapses duplicates in Android
+      final int notifId = dedupKey.hashCode & 0x7FFFFFFF;
 
       await localNotifications.show(
         notifId,
@@ -97,6 +167,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
             playSound: true,
             enableVibration: true,
             enableLights: true,
+            tag: dedupKey, // Android tag collapses duplicates into a single tray entry!
             styleInformation: BigTextStyleInformation(
               body,
               contentTitle: title,
@@ -141,10 +212,36 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
     }
 
     final supabase = Supabase.instance.client;
+    final prefs = await SharedPreferences.getInstance();
+
+    // Recover authenticated Supabase session in headless background isolate so RLS permits writes
+    if (supabase.auth.currentSession == null) {
+      try {
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final rawToken = prefs.getString(tokenKey);
+        if (rawToken != null && rawToken.trim().isNotEmpty) {
+          await supabase.auth.recoverSession(rawToken);
+        }
+      } catch (recoverErr) {
+        secureLog('[PushNotificationService] Background session recover notice: $recoverErr');
+      }
+    }
+    if (supabase.auth.currentSession?.isExpired == true) {
+      try {
+        await supabase.auth.refreshSession();
+      } catch (_) {}
+    }
+
     String? empId = data['employee_id']?.toString();
     String? orgId = data['organization_id']?.toString();
+    if (empId == null || empId.isEmpty) {
+      empId = prefs.getString('sp_bg_tracking_emp_id_v1');
+    }
+    if (orgId == null || orgId.isEmpty) {
+      orgId = prefs.getString('sp_bg_tracking_org_id_v1');
+    }
 
-    // If employee_id is not in data payload, attempt to resolve from current authenticated session
+    // If employee_id is not in data payload or prefs, attempt to resolve from current authenticated session
     if (empId == null || empId.isEmpty) {
       final authUid = supabase.auth.currentUser?.id;
       if (authUid != null && authUid.isNotEmpty) {
@@ -167,31 +264,37 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
     orgId ??= '0c621892-e938-4707-9957-13534ea32c19';
 
     if (!isStart) {
-      // Check-out / Stop shift tracking: mark status as checked_out
+      // Check-out / Stop shift tracking: mark status as clocked_out
+      await prefs.setBool('sp_bg_tracking_active_v1', false);
       await supabase.from('employee_live_locations').update({
-        'status': 'checked_out',
-        'motion_state': 'stationary',
+        'status': 'clocked_out',
+        'is_moving': false,
         'updated_at': DateTime.now().toUtc().toIso8601String(),
       }).eq('organization_id', orgId).eq('employee_id', empId);
-      secureLog('[PushNotificationService] Background location wakeup: employee $empId marked checked_out');
+      secureLog('[PushNotificationService] Background location wakeup: employee $empId marked clocked_out');
       return;
     }
 
-    // 1. Fast position retrieval: last known position first
-    Position? pos = await Geolocator.getLastKnownPosition();
+    await prefs.setBool('sp_bg_tracking_active_v1', true);
+    await prefs.setString('sp_bg_tracking_emp_id_v1', empId);
+    await prefs.setString('sp_bg_tracking_org_id_v1', orgId);
+
+    // 1. Acquire high-accuracy GPS fix (fallback to last known only if accurate)
+    Position? pos;
     try {
       pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
-          timeLimit: Duration(seconds: 10),
+          timeLimit: Duration(seconds: 15),
         ),
       );
     } catch (e) {
       secureLog('[PushNotificationService] Background high-accuracy GPS acquisition note: $e');
+      pos = await Geolocator.getLastKnownPosition();
     }
 
-    if (pos == null) {
-      secureLog('[PushNotificationService] Background location wakeup: could not acquire GPS fix');
+    if (pos == null || pos.isMocked) {
+      secureLog('[PushNotificationService] Background location wakeup: could not acquire valid GPS fix');
       return;
     }
 
@@ -206,43 +309,70 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
     } catch (_) {}
 
     final nowIso = DateTime.now().toUtc().toIso8601String();
-    final isMoving = pos.speed > 0.8;
+    final double rawSpeed = pos.speed > 0 ? pos.speed : 0.0;
+    final bool isMoving = rawSpeed >= 0.75;
+    final String status = isMoving ? 'moving' : 'on_duty';
 
-    // 3. Upsert into employee_live_locations for the HR Live Dashboard
-    await supabase.from('employee_live_locations').upsert([
-      {
+    // 3. Upsert into employee_live_locations using authoritative schema (with RPC fallback)
+    try {
+      await supabase.from('employee_live_locations').upsert([
+        {
+          'organization_id': orgId,
+          'employee_id': empId,
+          'latitude': pos.latitude,
+          'longitude': pos.longitude,
+          'accuracy': pos.accuracy,
+          'speed': rawSpeed,
+          'battery_level': batteryLevel,
+          'is_charging': isCharging,
+          'is_moving': isMoving,
+          'status': status,
+          'last_pinged_at': nowIso,
+          'updated_at': nowIso,
+        }
+      ], onConflict: 'organization_id,employee_id');
+    } catch (upsertErr) {
+      secureLog('[PushNotificationService] Background live upsert error ($upsertErr), trying RPC fallback...');
+      await supabase.rpc('fn_sync_employee_live_location', params: {
+        'p_organization_id': orgId,
+        'p_employee_id': empId,
+        'p_latitude': pos.latitude,
+        'p_longitude': pos.longitude,
+        'p_accuracy': pos.accuracy,
+        'p_speed': rawSpeed,
+        'p_battery_level': batteryLevel,
+        'p_is_charging': isCharging,
+        'p_is_moving': isMoving,
+        'p_status': status,
+        'p_cumulative_distance_meters': prefs.getDouble('sp_bg_tracking_cum_dist_v1') ?? 0.0,
+        'p_record_trail': false,
+      });
+    }
+
+    // 4. Record breadcrumb waypoint in employee_location_trails using authoritative schema
+    try {
+      await supabase.from('employee_location_trails').insert({
         'organization_id': orgId,
         'employee_id': empId,
         'latitude': pos.latitude,
         'longitude': pos.longitude,
-        'accuracy_meters': pos.accuracy,
-        'speed_mps': pos.speed,
-        'heading_degrees': pos.heading,
-        'altitude_meters': pos.altitude,
-        'status': isMoving ? 'moving' : 'on_duty',
-        'battery_percentage': batteryLevel,
-        'is_charging': isCharging,
-        'motion_state': isMoving ? 'moving' : 'stationary',
+        'accuracy': pos.accuracy,
+        'speed': rawSpeed,
+        'battery_level': batteryLevel,
+        'displacement_meters': 0.0,
+        'cumulative_distance_meters': prefs.getDouble('sp_bg_tracking_cum_dist_v1') ?? 0.0,
         'recorded_at': nowIso,
-        'updated_at': nowIso,
-      }
-    ], onConflict: 'organization_id,employee_id');
+        'metadata': {
+          'source': 'fcm_background_wakeup',
+          'status': status,
+          'is_charging': isCharging,
+        },
+      });
+    } catch (trailErr) {
+      secureLog('[PushNotificationService] Background trail insert notice: $trailErr');
+    }
 
-    // 4. Record breadcrumb waypoint in employee_location_trails
-    await supabase.from('employee_location_trails').insert({
-      'organization_id': orgId,
-      'employee_id': empId,
-      'latitude': pos.latitude,
-      'longitude': pos.longitude,
-      'accuracy_meters': pos.accuracy,
-      'speed_mps': pos.speed,
-      'heading_degrees': pos.heading,
-      'motion_state': isMoving ? 'moving' : 'stationary',
-      'battery_percentage': batteryLevel,
-      'recorded_at': nowIso,
-    });
-
-    secureLog('[PushNotificationService] Background GPS telemetry synced on biometric trigger for employee: $empId (${pos.latitude}, ${pos.longitude})');
+    secureLog('[PushNotificationService] Background GPS telemetry synced on wakeup for employee: $empId (${pos.latitude}, ${pos.longitude})');
   } catch (e) {
     secureLog('[PushNotificationService] Background location wakeup error: $e');
   }
@@ -555,11 +685,12 @@ class PushNotificationService {
     }
   }
 
-  /// Subscribe to global, organization, employee, and user topics
+  /// Subscribe strictly to tenant-scoped organization, employee, and user topics
   Future<void> _subscribeToTopics() async {
     try {
-      await _fcm.subscribeToTopic('all');
-      await _fcm.subscribeToTopic('all_employees');
+      // Unsubscribe from legacy global topics to prevent cross-tenant notification leakage
+      await _fcm.unsubscribeFromTopic('all');
+      await _fcm.unsubscribeFromTopic('all_employees');
 
       final user = UserService.instance.currentUser;
       final orgId = user.organizationId ?? user.companyId;
@@ -574,7 +705,7 @@ class PushNotificationService {
       if (authUid != null && authUid.isNotEmpty) {
         await _fcm.subscribeToTopic('user_$authUid');
       }
-      secureLog('[PushNotificationService] Subscribed to topics (all_employees, all, emp_$empId, user_$authUid)');
+      secureLog('[PushNotificationService] Subscribed to scoped topics (org_$orgId, emp_$empId, user_$authUid)');
     } catch (e) {
       secureLog('[PushNotificationService] Topic subscription notice: $e');
     }
@@ -735,15 +866,54 @@ class PushNotificationService {
   }
 
   void _showForegroundNotification(RemoteMessage message) {
-    final title = message.notification?.title ?? message.data['title'] ?? 'JOY PeopleHR';
-    final body = message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '';
+    final rawAction = (message.data['action'] ?? message.data['type'] ?? '').toString().toUpperCase();
+    final bool isSilent = rawAction == 'FETCH_LOCATION' ||
+        rawAction == 'START_SHIFT_TRACKING' ||
+        rawAction == 'STOP_SHIFT_TRACKING' ||
+        rawAction == 'HEARTBEAT' ||
+        message.data['silent'] == 'true' ||
+        message.data['silent'] == true;
 
-    if ((message.notification != null || body.isNotEmpty) && !kIsWeb) {
+    if (isSilent) return;
+
+    final title = (message.notification?.title ?? message.data['title'] ?? '').toString().trim();
+    final body = (message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '').toString().trim();
+
+    // Suppress empty / ghost notifications
+    if (body.isEmpty || (title == 'JOY PeopleHR' && body.isEmpty) || title.isEmpty) return;
+
+    // Suppress developer test notifications on release builds
+    final isDevTest = message.data['is_test'] == 'true' ||
+        message.data['is_test'] == true ||
+        message.data['source'] == 'DEV_TEST' ||
+        title.toUpperCase().contains('[TEST]') ||
+        title.toUpperCase().contains('[DEBUG]') ||
+        body.toUpperCase().contains('TEST NOTIFICATION');
+
+    if (kReleaseMode && isDevTest) {
+      secureLog('[PushNotificationService] Suppressed developer test notification in release mode');
+      return;
+    }
+
+    // Deterministic deduplication & debouncing
+    final dedupKey = message.data['dedup_key'] ??
+        message.data['event_id'] ??
+        message.data['idempotency_key'] ??
+        message.data['punch_id'] ??
+        message.data['delivery_id'] ??
+        '${message.data['event'] ?? message.data['route'] ?? title}_${title}_$body';
+
+    if (_isNotificationDebounced(dedupKey)) {
+      secureLog('[PushNotificationService] Suppressed duplicate foreground notification for key: $dedupKey');
+      return;
+    }
+
+    if (!kIsWeb) {
       if (!_isLocalNotificationsInitialized) {
         initLocalNotifications();
       }
-      // Safe 32-bit signed integer ID
-      final int notifId = (message.messageId?.hashCode ?? title.hashCode) & 0x7FFFFFFF;
+      // Safe 31-bit signed deterministic integer ID
+      final int notifId = dedupKey.hashCode & 0x7FFFFFFF;
       try {
         _localNotifications.show(
           notifId,
@@ -760,6 +930,7 @@ class PushNotificationService {
               playSound: true,
               enableVibration: true,
               enableLights: true,
+              tag: dedupKey, // Android tag collapses duplicates!
               styleInformation: BigTextStyleInformation(
                 body,
                 contentTitle: title,
@@ -784,27 +955,33 @@ class PushNotificationService {
 
   /// Store the notification in local persistent storage for the notification tray.
   void _storeNotification(RemoteMessage message) {
-    final title = message.notification?.title ?? message.data['title'] ?? 'JOY PeopleHR';
-    final body = message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '';
+    final rawAction = (message.data['action'] ?? message.data['type'] ?? '').toString().toUpperCase();
+    if (rawAction == 'FETCH_LOCATION' || message.data['silent'] == 'true' || message.data['silent'] == true) return;
+
+    final title = (message.notification?.title ?? message.data['title'] ?? '').toString().trim();
+    final body = (message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '').toString().trim();
     final route = message.data['route'] ?? message.data['screen'] ?? message.data['type'] ?? 'home';
 
-    if (title.isNotEmpty || body.isNotEmpty) {
-      LocalNotificationStore.instance.addNotification(
-        title: title,
-        body: body,
-        route: route.toString(),
-        data: Map<String, dynamic>.from(message.data),
-      );
-    }
+    if (title.isEmpty || body.isEmpty || (title == 'JOY PeopleHR' && body.isEmpty)) return;
+
+    LocalNotificationStore.instance.addNotification(
+      title: title,
+      body: body,
+      route: route.toString(),
+      data: Map<String, dynamic>.from(message.data),
+    );
   }
 
   /// Show an in-app banner overlay when the app is in the foreground.
   void _showInAppBanner(RemoteMessage message) {
-    final title = message.notification?.title ?? message.data['title'] ?? 'JOY PeopleHR';
-    final body = message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '';
+    final rawAction = (message.data['action'] ?? message.data['type'] ?? '').toString().toUpperCase();
+    if (rawAction == 'FETCH_LOCATION' || message.data['silent'] == 'true' || message.data['silent'] == true) return;
+
+    final title = (message.notification?.title ?? message.data['title'] ?? '').toString().trim();
+    final body = (message.notification?.body ?? message.data['body'] ?? message.data['message'] ?? '').toString().trim();
     final route = message.data['route'] ?? message.data['screen'] ?? message.data['type'] ?? 'home';
 
-    if (title.isEmpty && body.isEmpty) return;
+    if (title.isEmpty || body.isEmpty || (title == 'JOY PeopleHR' && body.isEmpty)) return;
 
     final context = navigatorKey.currentContext;
     if (context == null) return;

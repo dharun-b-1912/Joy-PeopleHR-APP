@@ -2104,6 +2104,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
             onPressed: () async {
               Navigator.pop(dialogCtx);
               await SupabaseAuthRepository().signOut();
+              if (context.mounted) {
+                Navigator.of(context, rootNavigator: true).popUntil((route) => route.isFirst);
+              }
             },
             child: const Text("Sign Out"),
           ),

@@ -86,29 +86,98 @@ class AttendanceDetailController extends ChangeNotifier {
 
     try {
       final employeeId = UserService.instance.currentUser.resolvedEmployeeId;
+      if (employeeId.isEmpty) {
+        _isLoading = false;
+        notifyListeners();
+        return;
+      }
       final results = await Future.wait([
-        _attendanceRepository.getTimesheets(
-          employeeId,
-          month: _selectedMonth.month,
-          year: _selectedMonth.year,
-        ),
-        _attendanceRepository.getAttendanceSummary(
-          employeeId,
-          month: _selectedMonth.month,
-          year: _selectedMonth.year,
-        ),
-        _attendanceRepository.getRegularizationRequests(employeeId),
-        _attendanceRepository.getAttendanceDeviations(employeeId),
-        _attendanceRepository.getActionableAttendanceExceptions(employeeId),
+        _attendanceRepository
+            .getTimesheets(
+              employeeId,
+              month: _selectedMonth.month,
+              year: _selectedMonth.year,
+            )
+            .timeout(const Duration(seconds: 5), onTimeout: () => _timesheets),
+        _attendanceRepository
+            .getRegularizationRequests(employeeId)
+            .timeout(const Duration(seconds: 4), onTimeout: () => _regularizations),
+        _attendanceRepository
+            .getAttendanceDeviations(employeeId)
+            .timeout(const Duration(seconds: 4), onTimeout: () => _deviations),
+        _attendanceRepository
+            .getActionableAttendanceExceptions(employeeId)
+            .timeout(const Duration(seconds: 4), onTimeout: () => _actionableExceptions),
       ]);
 
-      final fetchedTimesheets = results[0] as List<TimesheetEntryModel>;
+      final fetchedTimesheets = (results[0] as List<TimesheetEntryModel>?) ?? _timesheets;
       fetchedTimesheets.sort((a, b) => b.date.compareTo(a.date));
       _timesheets = fetchedTimesheets;
-      _summary = results[1] as AttendanceSummaryModel?;
-      _regularizations = results[2] as List<RegularizationRequestModel>;
-      _deviations = results[3] as List<AttendanceDeviationModel>;
-      _actionableExceptions = results[4] as List<AttendanceExceptionModel>;
+
+      // Compute AttendanceSummary directly from fetched timesheets (avoids redundant duplicate database query)
+      var present = 0, absent = 0, leave = 0, holidays = 0, weekOffs = 0;
+      var totalMinutes = 0, workedDayCount = 0;
+
+      for (final ts in fetchedTimesheets) {
+        switch (ts.status) {
+          case DayAttendanceStatus.present:
+          case DayAttendanceStatus.late:
+          case DayAttendanceStatus.regularized:
+          case DayAttendanceStatus.halfDayPresent:
+          case DayAttendanceStatus.halfDay:
+            present++;
+            break;
+          case DayAttendanceStatus.absent:
+          case DayAttendanceStatus.halfDayAbsent:
+            absent++;
+            break;
+          case DayAttendanceStatus.leave:
+            leave++;
+            break;
+          case DayAttendanceStatus.holiday:
+            holidays++;
+            break;
+          case DayAttendanceStatus.weekOff:
+            weekOffs++;
+            break;
+          case DayAttendanceStatus.notPayable:
+          case DayAttendanceStatus.none:
+            break;
+        }
+
+        if (ts.netWorkingMinutes > 0) {
+          totalMinutes += ts.netWorkingMinutes;
+          workedDayCount++;
+        }
+      }
+
+      final totalHours = (totalMinutes ~/ 60).toString().padLeft(2, '0');
+      final totalMins = (totalMinutes % 60).toString().padLeft(2, '0');
+      final avgMinutes = workedDayCount > 0 ? totalMinutes ~/ workedDayCount : 0;
+      final avgHours = (avgMinutes ~/ 60).toString().padLeft(2, '0');
+      final avgMins = (avgMinutes % 60).toString().padLeft(2, '0');
+
+      _summary = AttendanceSummaryModel(
+        totalWorkingDays: fetchedTimesheets
+            .where((t) =>
+                t.status != DayAttendanceStatus.weekOff &&
+                t.status != DayAttendanceStatus.holiday &&
+                t.status != DayAttendanceStatus.none)
+            .length,
+        presentDays: present,
+        absentDays: absent,
+        leaveDays: leave,
+        holidaysCount: holidays,
+        weekOffsCount: weekOffs,
+        totalHoursWorked: '${totalHours}h ${totalMins}m',
+        avgDailyHours: '${avgHours}h ${avgMins}m',
+      );
+
+      _regularizations = (results[1] as List<RegularizationRequestModel>?) ?? _regularizations;
+      _deviations = (results[2] as List<AttendanceDeviationModel>?) ?? _deviations;
+      _actionableExceptions = (results[3] as List<AttendanceExceptionModel>?) ?? _actionableExceptions;
+    } catch (e) {
+      // Gracefully prevent unhandled exceptions from locking UI in blank state
     } finally {
       _isLoading = false;
       notifyListeners();

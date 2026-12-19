@@ -11,6 +11,7 @@ import '../config/supabase_config.dart';
 import '../utils/secure_log.dart';
 import 'attendance_service.dart';
 import 'background_tracking_service.dart';
+import 'tenant_entitlement_service.dart';
 import 'user_service.dart';
 
 /// ShiftTrackingService
@@ -47,6 +48,12 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
 
   double _cumulativeDistanceMeters = 0.0;
   double get cumulativeDistanceMeters => _cumulativeDistanceMeters;
+
+  double _currentSpeedKmh = 0.0;
+  double get currentSpeedKmh => _currentSpeedKmh;
+
+  bool _isAlwaysGranted = false;
+  bool get isAlwaysGranted => _isAlwaysGranted;
 
   bool _isTracking = false;
   bool get isTracking => _isTracking;
@@ -280,6 +287,14 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
     final isOnLeave = session.isOnLeave;
     final isLoggedIn = UserService.instance.isLoggedIn;
 
+    // Strict entitlement rule: Never track fleet/shift GPS if disabled for organization
+    if (!TenantEntitlementService.instance.isFleetTrackingEnabled) {
+      if (_isTracking) {
+        stopShiftTracking();
+      }
+      return;
+    }
+
     // Strict privacy rule: If employee is on approved leave today OR has clocked out, never track GPS!
     if (isOnLeave || isCheckedOut) {
       if (_isTracking) {
@@ -322,6 +337,9 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Immediately transmits current device GPS to Supabase fleet radar with high-accuracy satellite fix
   Future<bool> syncCurrentDeviceLocation({String status = 'on_duty'}) async {
+    if (!TenantEntitlementService.instance.isFleetTrackingEnabled) {
+      return false;
+    }
     final session = AttendanceService.instance.session;
     if (session.isOnLeave || session.isCheckedOut) {
       return false;
@@ -402,7 +420,7 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
     final user = UserService.instance.currentUser;
     final orgId = (user.organizationId != null && user.organizationId!.isNotEmpty)
         ? user.organizationId!
-        : (user.companyId.isNotEmpty ? user.companyId : '0c621892-e938-4707-9957-13534ea32c19');
+        : user.companyId;
     final empId = user.dataId.isNotEmpty ? user.dataId : user.employeeId;
 
     if (orgId.isEmpty || empId.isEmpty) return [];
@@ -467,6 +485,10 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Starts the GPS stream with 35m distance filtering and Android Foreground Service
   Future<void> startShiftTracking() async {
+    if (!TenantEntitlementService.instance.isFleetTrackingEnabled) {
+      if (_isTracking) stopShiftTracking();
+      return;
+    }
     if (_isTracking) return;
 
     final user = UserService.instance.currentUser;
@@ -474,6 +496,7 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
 
     // Check location permission
     final permission = await Geolocator.checkPermission();
+    _isAlwaysGranted = permission == LocationPermission.always;
     if (permission != LocationPermission.always &&
         permission != LocationPermission.whileInUse) {
       secureLog('[ShiftTracking] Location permission not granted. Skipping track.');
@@ -521,9 +544,12 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
         distanceFilter: 10, // 10-meter displacement trigger
         intervalDuration: const Duration(seconds: 15),
         foregroundNotificationConfig: const ForegroundNotificationConfig(
-          notificationTitle: "JOY PeopleHR • Realtime Shift GPS",
-          notificationText: "Live fleet telemetry active during duty hours",
+          notificationTitle: "JOY PeopleHR • On-Duty Shift Tracking",
+          notificationText: "Live GPS active during checked-in shift hours",
+          notificationIcon: AndroidResource(name: 'ic_stat_notify', defType: 'drawable'),
           enableWakeLock: true,
+          enableWifiLock: true,
+          setOngoing: true,
         ),
       );
     } else if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
@@ -564,18 +590,35 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
-    // 3. 60-Second stationary heartbeat so HR radar knows device is alive in real time while desk idle
+    // 3. 60-Second stationary heartbeat (with indoor Wi-Fi/Cell medium-accuracy fallback)
     _stationaryHeartbeatTimer?.cancel();
     _stationaryHeartbeatTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
       if (!_isTracking) return;
       try {
-        final pos = await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 10),
-          ),
-        );
-        await _recordPosition(pos, isHeartbeat: true);
+        Position? pos;
+        try {
+          pos = await Geolocator.getCurrentPosition(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              timeLimit: Duration(seconds: 6),
+            ),
+          );
+        } catch (_) {
+          // Indoors (weak satellite signal): fall back to Wi-Fi/Cell Fused Location
+          try {
+            pos = await Geolocator.getCurrentPosition(
+              locationSettings: const LocationSettings(
+                accuracy: LocationAccuracy.medium,
+                timeLimit: Duration(seconds: 6),
+              ),
+            );
+          } catch (_) {
+            pos = await Geolocator.getLastKnownPosition();
+          }
+        }
+        if (pos != null) {
+          await _recordPosition(pos, isHeartbeat: true);
+        }
       } catch (e) {
         secureLog('[ShiftTracking] Heartbeat failed: $e');
       }
@@ -593,7 +636,7 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
     final user = UserService.instance.currentUser;
     final orgId = (user.organizationId != null && user.organizationId!.isNotEmpty)
         ? user.organizationId!
-        : (user.companyId.isNotEmpty ? user.companyId : '0c621892-e938-4707-9957-13534ea32c19');
+        : user.companyId;
     final empId = user.dataId.isNotEmpty ? user.dataId : user.employeeId;
 
     if (orgId.isEmpty || empId.isEmpty) return;
@@ -706,6 +749,9 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     _isMoving = isMoving;
+    _currentSpeedKmh = (currentPos.speed.isFinite && currentPos.speed > 0.3)
+        ? (currentPos.speed * 3.6)
+        : 0.0;
     _lastRecordedPosition = currentPos;
     _lastPingTime = DateTime.now();
     notifyListeners();
@@ -729,6 +775,27 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       secureLog('[ShiftTracking] Battery check error: $e');
     }
 
+    // Stationary indoor anti-drift anchor: snap to verified office work_location if inside its geofence
+    double payloadLat = currentPos.latitude;
+    double payloadLng = currentPos.longitude;
+    if (!isMoving && user.assignedLocations.isNotEmpty) {
+      for (final loc in user.assignedLocations) {
+        if (loc.latitude != 0.0 && loc.longitude != 0.0) {
+          final dist = Geolocator.distanceBetween(
+            currentPos.latitude,
+            currentPos.longitude,
+            loc.latitude,
+            loc.longitude,
+          );
+          if (dist <= loc.allowedRadiusMeters) {
+            payloadLat = loc.latitude;
+            payloadLng = loc.longitude;
+            break;
+          }
+        }
+      }
+    }
+
     try {
       final supabase = Supabase.instance.client;
 
@@ -739,8 +806,8 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
         'employee_name': user.name,
         'employee_code': user.employeeId,
         'department_name': user.department,
-        'latitude': currentPos.latitude,
-        'longitude': currentPos.longitude,
+        'latitude': payloadLat,
+        'longitude': payloadLng,
         'accuracy': currentPos.accuracy,
         'speed': rawSpeed,
         'battery_level': batteryLevel,

@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/config/supabase_config.dart';
 import '../../../core/services/user_service.dart';
 import '../../../repositories/interfaces/auth_repository.dart';
 import '../../../repositories/supabase/supabase_auth_repository.dart';
@@ -23,7 +26,17 @@ class AuthController extends ChangeNotifier {
         _sessionHydrator = sessionHydrator ?? _defaultSessionHydrator;
 
   static Future<void> _defaultSessionHydrator(String refreshToken) async {
-    await Supabase.instance.client.auth.setSession(refreshToken);
+    final res = await Supabase.instance.client.auth.setSession(refreshToken);
+    final session = res.session ?? Supabase.instance.client.auth.currentSession;
+    if (session != null) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final persistStr = jsonEncode(session.toJson());
+        await prefs.setString(tokenKey, persistStr);
+        await prefs.setString("flutter.$tokenKey", persistStr);
+      } catch (_) {}
+    }
   }
 
   bool _isLoading = false;

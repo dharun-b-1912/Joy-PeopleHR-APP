@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../models/break_models.dart';
 import '../../models/hrms_models.dart';
@@ -65,8 +67,44 @@ class AttendanceService extends ChangeNotifier {
   String? _subscribedEmpId;
   Timer? _debounceTimer;
 
+  static const String _prefCachedSessionKey = 'sp_cached_attendance_session_v2';
+
+  /// Loads cached session from local disk for instant 0ms app start
+  Future<void> _loadCachedSessionFromDisk() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefCachedSessionKey);
+      if (raw != null && raw.trim().isNotEmpty) {
+        final map = jsonDecode(raw) as Map<String, dynamic>;
+        final cachedDate = map['_cached_date']?.toString();
+        final today = AttendanceTimeService.getBusinessDate();
+        if (cachedDate == today || map['status'] == 'checkedIn') {
+          _session = AttendanceSession.fromMap(map);
+          if (_session.isCheckedIn) {
+            _startTickerIfNeeded();
+          }
+          notifyListeners();
+          secureLog('[AttendanceService] Restored instant cached session (${_session.status.name}) from disk');
+        }
+      }
+    } catch (e) {
+      secureLog('[AttendanceService] Notice loading cached session: $e');
+    }
+  }
+
+  /// Persists session state to local disk for offline / instant restore
+  Future<void> _persistSessionToDisk(AttendanceSession session) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final map = session.toMap();
+      map['_cached_date'] = AttendanceTimeService.getBusinessDate();
+      await prefs.setString(_prefCachedSessionKey, jsonEncode(map));
+    } catch (_) {}
+  }
+
   /// Initializes session listener and loads today's real attendance from Supabase
   void initializeSession() {
+    _loadCachedSessionFromDisk();
     UserService.instance.addListener(() {
       fetchTodayAttendance();
     });
@@ -164,19 +202,19 @@ class AttendanceService extends ChangeNotifier {
         employeeId: user.dataId,
         shiftId: dailyRow?['shift_id']?.toString(),
         date: sessionDate,
-      );
+      ).timeout(const Duration(seconds: 4), onTimeout: () => const BreakPolicySummary());
       final breaksFuture = _repository.fetchTodayBreakEvents(
         employeeId: user.dataId,
         attendanceDate: sessionDate,
-      );
+      ).timeout(const Duration(seconds: 4), onTimeout: () => <BreakEventModel>[]);
       final exceptionsFuture = _repository.fetchTodayBreakExceptions(
         employeeId: user.dataId,
         attendanceDate: sessionDate,
-      );
+      ).timeout(const Duration(seconds: 4), onTimeout: () => <BreakExceptionModel>[]);
       final otFuture = _repository.fetchTodayApprovedOtMinutes(
         employeeId: user.dataId,
         attendanceDate: sessionDate,
-      );
+      ).timeout(const Duration(seconds: 4), onTimeout: () => 0);
 
       if (dailyRow != null) {
         final firstIn = dailyRow['first_check_in']?.toString();
@@ -249,6 +287,9 @@ class AttendanceService extends ChangeNotifier {
         _session = const AttendanceSession(status: AttendanceStatus.notCheckedIn);
         _ticker?.cancel();
       }
+
+      // Persist latest session to disk immediately so next app open is 0ms instant
+      _persistSessionToDisk(_session);
 
       final policy = await policyFuture;
       final todayBreaks = await breaksFuture;
@@ -356,6 +397,14 @@ class AttendanceService extends ChangeNotifier {
       return const CheckInResult(
         success: false,
         message: "Processing check-in request. Please wait...",
+      );
+    }
+
+    final currentUser = UserService.instance.currentUser;
+    if (!currentUser.isMobileCheckInAllowed) {
+      return CheckInResult(
+        success: false,
+        message: "Mobile check-in is disabled for ${currentUser.companyName?.isNotEmpty == true ? currentUser.companyName : 'your organization'}. Please punch on the Biometric Terminal.",
       );
     }
 
@@ -479,6 +528,14 @@ class AttendanceService extends ChangeNotifier {
       return const CheckInResult(
         success: false,
         message: "Check-out failed: You are not currently checked in.",
+      );
+    }
+
+    final currentUser = UserService.instance.currentUser;
+    if (!currentUser.isMobileCheckOutAllowed) {
+      return CheckInResult(
+        success: false,
+        message: "Mobile check-out is disabled for ${currentUser.companyName?.isNotEmpty == true ? currentUser.companyName : 'your organization'}. Please punch on the Biometric Terminal.",
       );
     }
 

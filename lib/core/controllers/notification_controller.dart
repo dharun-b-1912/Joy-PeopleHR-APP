@@ -60,7 +60,16 @@ class NotificationController extends ChangeNotifier {
           schema: 'public',
           table: 'notification_events',
           callback: (payload) {
-            secureLog('[REALTIME] notification_events change event -> refreshing notifications');
+            final rec = payload.newRecord.isNotEmpty ? payload.newRecord : payload.oldRecord;
+            final user = UserService.instance.currentUser;
+            final userOrg = (user.organizationId ?? user.companyId).trim();
+            final authUid = Supabase.instance.client.auth.currentUser?.id.trim() ?? '';
+            final recOrg = rec['organization_id']?.toString().trim() ?? '';
+            final recUser = rec['recipient_user_id']?.toString().trim() ?? '';
+            if (userOrg.isNotEmpty && recOrg.isNotEmpty && recOrg != userOrg) return;
+            if (recUser.isNotEmpty && recUser != authUid && recUser != targetId) return;
+            if (recUser.isEmpty && (userOrg.isEmpty || recOrg != userOrg)) return;
+            secureLog('[REALTIME] scoped notification_events change event -> refreshing notifications');
             loadNotifications();
           },
         )
@@ -68,8 +77,13 @@ class NotificationController extends ChangeNotifier {
           event: PostgresChangeEvent.all,
           schema: 'public',
           table: 'document_requests',
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'employee_id',
+            value: targetId,
+          ),
           callback: (payload) {
-            secureLog('[REALTIME] document_requests change event -> refreshing notifications');
+            secureLog('[REALTIME] scoped document_requests change event -> refreshing notifications');
             loadNotifications();
           },
         )

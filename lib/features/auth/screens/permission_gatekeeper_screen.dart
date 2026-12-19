@@ -5,10 +5,12 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:permission_handler/permission_handler.dart';
 import '../../../core/services/location_service.dart';
 import '../../../core/services/web_location_bridge.dart';
 import '../../../core/services/push_notification_service.dart';
 import '../../../core/services/shift_tracking_service.dart';
+import '../../../core/services/tenant_entitlement_service.dart';
 import '../../../core/theme/klarna_tokens.dart';
 import '../../../core/utils/secure_log.dart';
 import '../../../widgets/core/app_button.dart';
@@ -206,6 +208,16 @@ class _PermissionGatekeeperScreenState extends State<PermissionGatekeeperScreen>
         }
         try {
           permission = await Geolocator.requestPermission();
+          if (permission == LocationPermission.whileInUse &&
+              !kIsWeb &&
+              defaultTargetPlatform == TargetPlatform.android) {
+            // Upgrade to "Allow all the time" so background GPS works when app is closed
+            final bgStatus = await Permission.locationAlways.status;
+            if (!bgStatus.isGranted) {
+              await Permission.locationAlways.request();
+              permission = await Geolocator.checkPermission();
+            }
+          }
         } catch (e) {
           secureLog('[PermissionGatekeeper] Geolocator.requestPermission error: $e');
         }
@@ -314,8 +326,10 @@ class _PermissionGatekeeperScreenState extends State<PermissionGatekeeperScreen>
 
   void _checkAllGranted() {
     if (_isLocationGranted && _isNotificationGranted) {
-      // Immediately transmit device GPS to live fleet radar upon permission grant
-      ShiftTrackingService.instance.syncCurrentDeviceLocation();
+      // Immediately transmit device GPS to live fleet radar only if enabled for tenant
+      if (TenantEntitlementService.instance.isFleetTrackingEnabled) {
+        ShiftTrackingService.instance.syncCurrentDeviceLocation();
+      }
       Future.delayed(const Duration(milliseconds: 500), () {
         if (mounted) {
           widget.onPermissionsGranted();

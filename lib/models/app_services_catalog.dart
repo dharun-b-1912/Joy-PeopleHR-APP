@@ -10,13 +10,6 @@ import 'hrms_models.dart';
 
 final List<AppletTileModel> quickServices = [
   const AppletTileModel(
-    id: "regularize",
-    label: "Regularize",
-    icon: CupertinoIcons.arrow_2_squarepath,
-    bg: KlarnaWorkForceTokens.iconBgRose,
-    fg: KlarnaWorkForceTokens.iconFgRose,
-  ),
-  const AppletTileModel(
     id: "apply_leave",
     label: "Leave",
     icon: CupertinoIcons.calendar,
@@ -24,23 +17,23 @@ final List<AppletTileModel> quickServices = [
     fg: KlarnaWorkForceTokens.iconFgLavender,
   ),
   const AppletTileModel(
+    id: "on_duty",
+    label: "On Duty",
+    icon: CupertinoIcons.briefcase,
+    bg: KlarnaWorkForceTokens.iconBgTeal,
+    fg: KlarnaWorkForceTokens.iconFgTeal,
+  ),
+  const AppletTileModel(
+    id: "regularize",
+    label: "Regularize",
+    icon: CupertinoIcons.arrow_2_squarepath,
+    bg: KlarnaWorkForceTokens.iconBgRose,
+    fg: KlarnaWorkForceTokens.iconFgRose,
+  ),
+  const AppletTileModel(
     id: "payslip",
     label: "Payslip",
     icon: CupertinoIcons.doc_text,
-    bg: KlarnaWorkForceTokens.iconBgSky,
-    fg: KlarnaWorkForceTokens.iconFgSky,
-  ),
-  const AppletTileModel(
-    id: "claims",
-    label: "Claims",
-    icon: CupertinoIcons.money_dollar_circle,
-    bg: KlarnaWorkForceTokens.iconBgPeach,
-    fg: KlarnaWorkForceTokens.iconFgPeach,
-  ),
-  const AppletTileModel(
-    id: "helpdesk",
-    label: "HR Helpdesk",
-    icon: CupertinoIcons.question_circle_fill,
     bg: KlarnaWorkForceTokens.iconBgSky,
     fg: KlarnaWorkForceTokens.iconFgSky,
   ),
@@ -53,6 +46,13 @@ final List<AppletTileModel> allServicesList = [
     icon: CupertinoIcons.clock,
     bg: KlarnaWorkForceTokens.iconBgMint,
     fg: KlarnaWorkForceTokens.iconFgMint,
+  ),
+  const AppletTileModel(
+    id: "on_duty",
+    label: "On Duty\nRequest",
+    icon: CupertinoIcons.briefcase,
+    bg: KlarnaWorkForceTokens.iconBgTeal,
+    fg: KlarnaWorkForceTokens.iconFgTeal,
   ),
   const AppletTileModel(
     id: "leave",

@@ -46,4 +46,10 @@ abstract class IAuthRepository {
 
   /// Fetch sensitive statutory & bank details after successful password verification
   Future<PayrollStatutoryModel?> getSensitiveStatutoryDetails(String employeeId);
+
+  /// In-app account deletion flow complying with Apple App Store Guideline 5.1.1(v)
+  Future<bool> deleteAccount();
+
+  /// Request account deprovisioning / deletion from organization HR
+  Future<bool> requestAccountDeletion({String? reason});
 }

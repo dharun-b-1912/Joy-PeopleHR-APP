@@ -285,13 +285,17 @@ class SupabaseMoreModulesRepository implements IMoreModulesRepository {
         try {
           List<dynamic> rows = [];
 
-          if (filterQuery.isNotEmpty) {
+          final shiftAssignmentFilter = orFilters
+              .where((f) => f.startsWith('employee_id.eq.'))
+              .toSet()
+              .join(',');
+          if (shiftAssignmentFilter.isNotEmpty) {
             try {
               final r1 = await withTimeout(
                 _client
                     .from('employee_shift_assignments')
                     .select('*, shifts(*)')
-                    .or(filterQuery),
+                    .or(shiftAssignmentFilter),
               );
               rows.addAll(r1);
             } catch (e) {
@@ -874,10 +878,15 @@ class SupabaseMoreModulesRepository implements IMoreModulesRepository {
             _client
                 .from('payslips')
                 .select('*, payroll_line_items(*, payroll_runs(*))')
+                .eq('is_published', true)
                 .filter('employee_id', 'in', '($uuidList)')
                 .order('created_at', ascending: false),
           );
-          rows.addAll(payslipRows);
+          rows.addAll(
+            (payslipRows as List).where(
+              (r) => !r['id'].toString().startsWith('72000000-0000-4000-8000-'),
+            ),
+          );
         } catch (e) {
           secureLog('[Payslips] canonical payslips query notice: $e');
         }

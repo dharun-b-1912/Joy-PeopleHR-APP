@@ -1,14 +1,17 @@
 import 'dart:async';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:battery_plus/battery_plus.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:http/http.dart' as http;
 import '../../../../core/services/shift_tracking_service.dart';
 import '../../../../core/services/user_service.dart';
 import '../../../../core/services/google_geocoding_service.dart';
+import '../../../../widgets/dialogs/location_prominent_disclosure_dialog.dart';
 
 enum TimelineItemType { stay, trip }
 
@@ -89,6 +92,8 @@ class _EmployeeLocationScreenState extends State<EmployeeLocationScreen> {
   bool _isCharging = false;
   bool _isLoadingGps = false;
   bool _isLoadingTrails = false;
+  bool _hasBgLocationAlways = false;
+  bool _isBatteryUnrestricted = false;
 
   late String _selectedDate;
   List<Map<String, dynamic>> _rawTrails = [];
@@ -108,6 +113,62 @@ class _EmployeeLocationScreenState extends State<EmployeeLocationScreen> {
     _loadCurrentLocationAndBattery();
     _loadHistoricalTrails(_selectedDate);
     _loadProfileMarker();
+    _refreshBackgroundPermissionStatus();
+  }
+
+  Future<void> _refreshBackgroundPermissionStatus() async {
+    if (kIsWeb) return;
+    try {
+      final locPerm = await Geolocator.checkPermission();
+      final bgAlways = locPerm == LocationPermission.always ||
+          await Permission.locationAlways.isGranted;
+      final batUnrestricted =
+          await Permission.ignoreBatteryOptimizations.isGranted;
+      if (mounted) {
+        setState(() {
+          _hasBgLocationAlways = bgAlways;
+          _isBatteryUnrestricted = batUnrestricted;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _toggleBackgroundLocation(bool enable) async {
+    if (kIsWeb) return;
+    if (!enable) {
+      await openAppSettings();
+      await _refreshBackgroundPermissionStatus();
+      return;
+    }
+    final agreed = await LocationProminentDisclosureDialog.show(context);
+    if (!agreed || !mounted) return;
+    var locPerm = await Geolocator.checkPermission();
+    if (locPerm == LocationPermission.denied) {
+      locPerm = await Geolocator.requestPermission();
+    }
+    if (locPerm == LocationPermission.whileInUse) {
+      final res = await Permission.locationAlways.request();
+      if (!res.isGranted) {
+        await openAppSettings();
+      }
+    } else if (locPerm == LocationPermission.deniedForever) {
+      await openAppSettings();
+    }
+    await _refreshBackgroundPermissionStatus();
+  }
+
+  Future<void> _toggleBatteryOptimization(bool enable) async {
+    if (kIsWeb) return;
+    if (!enable) {
+      await openAppSettings();
+      await _refreshBackgroundPermissionStatus();
+      return;
+    }
+    final res = await Permission.ignoreBatteryOptimizations.request();
+    if (!res.isGranted) {
+      await openAppSettings();
+    }
+    await _refreshBackgroundPermissionStatus();
   }
 
   Future<void> _loadProfileMarker() async {
@@ -910,6 +971,110 @@ class _EmployeeLocationScreenState extends State<EmployeeLocationScreen> {
                       ),
                     ),
                     const SizedBox(height: 12),
+
+                    // Background Tracking & Battery Optimization Toggles (Play-Compliant)
+                    if (!kIsWeb) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF8FAFC),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: (_hasBgLocationAlways && _isBatteryUnrestricted)
+                                ? const Color(0xFFBBF7D0)
+                                : const Color(0xFFFDE68A),
+                          ),
+                        ),
+                        child: Column(
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  CupertinoIcons.location_circle_fill,
+                                  size: 18,
+                                  color: _hasBgLocationAlways
+                                      ? const Color(0xFF16A34A)
+                                      : const Color(0xFFD97706),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      const Text(
+                                        'Background Shift GPS (All the time)',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: Color(0xFF0F172A),
+                                        ),
+                                      ),
+                                      Text(
+                                        _hasBgLocationAlways
+                                            ? 'Active even when app is closed'
+                                            : 'Tap switch to allow background tracking',
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          color: Color(0xFF64748B),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Switch.adaptive(
+                                  value: _hasBgLocationAlways,
+                                  activeTrackColor: const Color(0xFF16A34A),
+                                  onChanged: _toggleBackgroundLocation,
+                                ),
+                              ],
+                            ),
+                            const Divider(height: 10, color: Color(0xFFE2E8F0)),
+                            Row(
+                              children: [
+                                Icon(
+                                  CupertinoIcons.battery_charging,
+                                  size: 18,
+                                  color: _isBatteryUnrestricted
+                                      ? const Color(0xFF16A34A)
+                                      : const Color(0xFFD97706),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      const Text(
+                                        'Unrestricted Battery Mode',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: Color(0xFF0F172A),
+                                        ),
+                                      ),
+                                      Text(
+                                        _isBatteryUnrestricted
+                                            ? 'Background GPS wakeups protected'
+                                            : 'Disable battery saver for live sync',
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          color: Color(0xFF64748B),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Switch.adaptive(
+                                  value: _isBatteryUnrestricted,
+                                  activeTrackColor: const Color(0xFF16A34A),
+                                  onChanged: _toggleBatteryOptimization,
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
 
                     // Quick Date Selector
                     Row(

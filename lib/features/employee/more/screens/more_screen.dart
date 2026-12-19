@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import '../../../../core/controllers/employee_controller.dart';
 import '../../../../core/services/app_version_service.dart';
+import '../../../../core/services/tenant_entitlement_service.dart';
 import '../../../../core/theme/klarna_tokens.dart';
 import '../../../../widgets/core/app_card.dart';
 import '../../../../widgets/core/app_header.dart';
@@ -17,6 +18,7 @@ import '../../payslips/screens/payslips_screen.dart';
 import '../../performance/screens/performance_screen.dart';
 import '../../roster/screens/shift_roster_screen.dart';
 import '../../attendance/screens/attendance_screen.dart';
+import '../../attendance/dialogs/on_duty_modal.dart';
 import '../../attendance/screens/my_day_timeline_screen.dart';
 import '../../attendance/screens/work_hours_summary_screen.dart';
 import '../../attendance/screens/break_history_screen.dart';
@@ -41,6 +43,7 @@ class _MoreScreenState extends State<MoreScreen> {
     MoreModulesController.instance.initialize();
     GarmentRepository.instance.checkEntitlement();
     FaceAttendService.instance.fetchTenantStatus();
+    TenantEntitlementService.instance.syncFromSupabase();
   }
 
   void _navigateToModule(BuildContext context, String id) {
@@ -74,6 +77,9 @@ class _MoreScreenState extends State<MoreScreen> {
       case 'regularization':
         target = const AttendanceScreen(initialTabIndex: 2);
         break;
+      case 'on_duty':
+        showOnDutyModal(context);
+        return;
       case 'roster':
         target = const ShiftRosterScreen();
         break;
@@ -124,11 +130,13 @@ class _MoreScreenState extends State<MoreScreen> {
         MoreModulesController.instance,
         GarmentRepository.instance,
         FaceAttendService.instance,
+        TenantEntitlementService.instance,
       ]),
       builder: (context, _) {
         final controller = MoreModulesController.instance;
         final garmentRepo = GarmentRepository.instance;
         final faceAttend = FaceAttendService.instance;
+        final entitlements = TenantEntitlementService.instance;
 
         // Categorized modules catalog
         final sections = [
@@ -254,16 +262,17 @@ class _MoreScreenState extends State<MoreScreen> {
                 'badge': null,
                 'badgeType': StatusType.info,
               },
-              {
-                'id': 'locations',
-                'title': 'Locations',
-                'subtitle': 'Live GPS & travel timeline',
-                'icon': CupertinoIcons.location_solid,
-                'bg': AppColors.mintBg,
-                'fg': AppColors.mintFg,
-                'badge': 'Live',
-                'badgeType': StatusType.success,
-              },
+              if (entitlements.isFleetTrackingEnabled)
+                {
+                  'id': 'locations',
+                  'title': 'Locations',
+                  'subtitle': 'Live GPS & travel timeline',
+                  'icon': CupertinoIcons.location_solid,
+                  'bg': AppColors.mintBg,
+                  'fg': AppColors.mintFg,
+                  'badge': 'Live',
+                  'badgeType': StatusType.success,
+                },
             ],
           },
           {
@@ -356,16 +365,17 @@ class _MoreScreenState extends State<MoreScreen> {
                 'badge': controller.goals.isNotEmpty ? "${controller.goals.length} Goals" : null,
                 'badgeType': StatusType.info,
               },
-              {
-                'id': 'lms',
-                'title': 'Learning & LMS',
-                'subtitle': 'YouTube courses & assessments',
-                'icon': CupertinoIcons.book_fill,
-                'bg': AppColors.skyBg,
-                'fg': AppColors.skyFg,
-                'badge': 'Training',
-                'badgeType': StatusType.success,
-              },
+              if (entitlements.isLmsEnabled)
+                {
+                  'id': 'lms',
+                  'title': 'Learning & LMS',
+                  'subtitle': 'YouTube courses & assessments',
+                  'icon': CupertinoIcons.book_fill,
+                  'bg': AppColors.skyBg,
+                  'fg': AppColors.skyFg,
+                  'badge': 'Training',
+                  'badgeType': StatusType.success,
+                },
             ],
           },
         ];
@@ -378,6 +388,7 @@ class _MoreScreenState extends State<MoreScreen> {
               await Future.wait([
                 GarmentRepository.instance.checkEntitlement(),
                 FaceAttendService.instance.fetchTenantStatus(),
+                TenantEntitlementService.instance.syncFromSupabase(forceRefresh: true),
                 controller.loadAllData(),
               ]);
             },

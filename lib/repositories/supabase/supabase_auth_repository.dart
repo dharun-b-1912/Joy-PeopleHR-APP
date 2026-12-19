@@ -220,18 +220,17 @@ class SupabaseAuthRepository implements IAuthRepository {
         'code': prevUser.employeeId,
         'uuid': prevUser.dataId,
       });
+      // Immediately clear local identity & tokens so UI transitions to LoginScreen without delay
+      await UserService.instance.clearUser(explicitLogout: true);
       try {
-        final prefs = await SharedPreferences.getInstance();
-        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-        await prefs.remove(tokenKey);
-        await prefs.remove("flutter.$tokenKey");
-      } catch (_) {}
-      await _client.auth.signOut();
+        await _client.auth.signOut().timeout(const Duration(seconds: 4));
+      } catch (e) {
+        secureLog('[Auth] Remote sign out notice (local session already cleared): $e');
+      }
       secureLog('[Auth] Signed out from Supabase Auth');
     } catch (e) {
       secureLog('[Auth] Sign out error: $e');
-    } finally {
-      await UserService.instance.clearUser();
+      await UserService.instance.clearUser(explicitLogout: true);
     }
   }
 
@@ -242,39 +241,70 @@ class SupabaseAuthRepository implements IAuthRepository {
   @override
   Future<UserModel?> restoreSession() async {
     try {
-      // 1. First, check if a cached user model already exists locally on the device (0ms, offline)
-      final cachedUser = await UserService.instance.loadCachedUser();
-
-      if (cachedUser != null) {
-        UserService.instance.setUser(cachedUser);
-        secureLog('[Auth] Cached local session restored immediately: ${cachedUser.name} (${cachedUser.employeeId})');
+      if (await UserService.instance.isExplicitlyLoggedOut()) {
+        await UserService.instance.clearUser(explicitLogout: true);
+        return null;
       }
 
       var session = _client.auth.currentSession;
 
       // 1b. If session is still null due to Gotrue async background initialization on Android,
-      // recover it synchronously from local token storage so we never get a false null!
+      // wait briefly for it to finish, then recover once from local token storage if needed.
+      if (session == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        session = _client.auth.currentSession;
+      }
       if (session == null) {
         try {
           final prefs = await SharedPreferences.getInstance();
           final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-          final rawToken = prefs.getString(tokenKey);
+          final rawToken = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
           if (rawToken != null && rawToken.trim().isNotEmpty) {
             secureLog('[Auth] Recovering Gotrue session explicitly from local token storage...');
             final recoveredRes = await _client.auth.recoverSession(rawToken);
             session = recoveredRes.session;
             secureLog('[Auth] Successfully recovered Gotrue session for: ${session?.user.email}');
           }
+        } on AuthException catch (authErr) {
+          secureLog('[Auth] Stored session rejected by auth server: ${authErr.message}');
+          await UserService.instance.clearUser(explicitLogout: false);
+          return null;
         } catch (recoverErr) {
-          secureLog('[Auth] Explicit recoverSession notice: $recoverErr');
+          secureLog('[Auth] Explicit recoverSession notice (preserving local cache): $recoverErr');
+          final cachedFallback = await UserService.instance.loadCachedUser();
+          if (cachedFallback != null) {
+            return cachedFallback;
+          }
         }
       }
 
+      if (session == null) {
+        final cachedFallback = await UserService.instance.loadCachedUser();
+        final prefs = await SharedPreferences.getInstance();
+        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+        final hasToken = (prefs.getString(tokenKey)?.trim().isNotEmpty ?? false) ||
+            (prefs.getString("flutter.$tokenKey")?.trim().isNotEmpty ?? false);
+        if (cachedFallback != null && hasToken) {
+          return cachedFallback;
+        }
+        await UserService.instance.clearUser(explicitLogout: false);
+        return null;
+      }
+
+      // Now that a verified Supabase Auth session exists, restore cached user immediately
+      final cachedUser = await UserService.instance.loadCachedUser();
+      if (cachedUser != null) {
+        UserService.instance.setUser(cachedUser);
+        secureLog('[Auth] Cached local session restored with verified auth: ${cachedUser.name} (${cachedUser.employeeId})');
+      }
+
       // 2. If session token is expired, refresh it automatically using refresh token
-      if (session != null && session.isExpired) {
+      if (session.isExpired) {
         try {
           secureLog('[Auth] Stored Supabase token is expired — attempting auto-refresh...');
-          final refreshRes = await _client.auth.refreshSession();
+          final refreshRes = await _client.auth
+              .refreshSession()
+              .timeout(const Duration(seconds: 6));
           session = refreshRes.session;
           if (session != null) {
             final prefs = await SharedPreferences.getInstance();
@@ -284,8 +314,18 @@ class SupabaseAuthRepository implements IAuthRepository {
             await prefs.setString("flutter.$tokenKey", persistStr);
           }
           secureLog('[Auth] Token refresh successful for ${session?.user.email}');
+        } on AuthException catch (authErr) {
+          secureLog('[Auth] Refresh token rejected by server: ${authErr.message}');
+          await UserService.instance.clearUser(explicitLogout: false);
+          try {
+            await _client.auth.signOut();
+          } catch (_) {}
+          return null;
         } catch (refreshErr) {
-          secureLog('[Auth] Token auto-refresh notice: $refreshErr');
+          secureLog('[Auth] Token auto-refresh notice (preserving local session): $refreshErr');
+          if (cachedUser != null) {
+            return cachedUser;
+          }
         }
       }
 
@@ -325,7 +365,7 @@ class SupabaseAuthRepository implements IAuthRepository {
           authUid: authUser.id,
           authEmail: authUser.email,
           authAvatarUrl: authUser.userMetadata?['avatar_url'] as String?,
-        );
+        ).timeout(const Duration(seconds: 3));
 
         if (resolution.success && resolution.userModel != null) {
           UserService.instance.setUser(resolution.userModel!);
@@ -745,5 +785,45 @@ class SupabaseAuthRepository implements IAuthRepository {
       return 'No account found for this email.';
     }
     return 'Authentication failed. Please try again.';
+  }
+
+  // ────────────────────────────────────────────────────────────────────────
+  // Apple Guideline 5.1.1(v) Compliant In-App Account Deletion Flow
+  // ────────────────────────────────────────────────────────────────────────
+
+  @override
+  Future<bool> deleteAccount() async {
+    return requestAccountDeletion(reason: 'Self-service account deletion');
+  }
+
+  @override
+  Future<bool> requestAccountDeletion({String? reason}) async {
+    try {
+      final user = _client.auth.currentUser;
+      if (user == null) return false;
+
+      // In an enterprise workforce HR system, account deletion flags the profile
+      // for deprovisioning, revokes active FCM device tokens, and terminates sessions.
+      await _client
+          .from('employee_device_tokens')
+          .update({'token_status': 'REVOKED'})
+          .eq('auth_user_id', user.id)
+          .catchError((_) => null);
+
+      await _client
+          .from('user_profiles')
+          .update({
+            'status': 'DELETION_REQUESTED',
+            'updated_at': DateTime.now().toIso8601String(),
+          })
+          .eq('auth_user_id', user.id)
+          .catchError((_) => null);
+
+      await signOut();
+      return true;
+    } catch (e) {
+      secureLog('[Auth] account deletion error: $e');
+      return false;
+    }
   }
 }

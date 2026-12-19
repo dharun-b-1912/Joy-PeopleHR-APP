@@ -1,6 +1,6 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../../repositories/supabase/supabase_auth_repository.dart';
 import '../../../../core/services/user_service.dart';
 import '../../../../core/theme/klarna_tokens.dart';
 import '../../../../widgets/core/app_button.dart';
@@ -92,10 +92,9 @@ class SwitchAccountScreen extends StatelessWidget {
                   variant: AppButtonVariant.secondaryPill,
                   isFullWidth: true,
                   onPressed: () async {
-                    await Supabase.instance.client.auth.signOut();
-                    UserService.instance.clearUser();
+                    await SupabaseAuthRepository().signOut();
                     if (context.mounted) {
-                      Navigator.of(context).popUntil((route) => route.isFirst);
+                      Navigator.of(context, rootNavigator: true).popUntil((route) => route.isFirst);
                     }
                   },
                 ),
