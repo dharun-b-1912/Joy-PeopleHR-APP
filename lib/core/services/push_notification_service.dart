@@ -293,8 +293,8 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
       pos = await Geolocator.getLastKnownPosition();
     }
 
-    if (pos == null || pos.isMocked) {
-      secureLog('[PushNotificationService] Background location wakeup: could not acquire valid GPS fix');
+    if (pos == null || pos.isMocked || pos.accuracy > 250.0) {
+      secureLog('[PushNotificationService] Background location wakeup: could not acquire accurate GPS fix (accuracy=${pos?.accuracy})');
       return;
     }
 
@@ -618,6 +618,12 @@ class PushNotificationService {
 
       // 5. Setup Foreground Notification Listener
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        final msgOrgId = message.data['organization_id']?.toString().trim() ?? '';
+        final activeOrgId = UserService.instance.currentUser.organizationId?.trim() ?? '';
+        if (msgOrgId.isNotEmpty && activeOrgId.isNotEmpty && msgOrgId != activeOrgId) {
+          secureLog('[PushNotificationService] Dropped cross-org foreground message ($msgOrgId != $activeOrgId)');
+          return;
+        }
         secureLog('[PushNotificationService] Foreground message: ${message.notification?.title}');
         _showForegroundNotification(message);
         _storeNotification(message);
@@ -745,7 +751,22 @@ class PushNotificationService {
           } catch (_) {}
         }
 
-        // 1. Sync to employee_device_tokens table
+        // 1. Revoke this device token from any previous account so one device only receives pushes for the active login
+        if (authUid != null && authUid.isNotEmpty) {
+          try {
+            await Supabase.instance.client
+                .from('employee_device_tokens')
+                .update({
+                  'token_status': 'REVOKED',
+                  'updated_at': DateTime.now().toIso8601String(),
+                })
+                .eq('fcm_token', token)
+                .neq('auth_user_id', authUid)
+                .eq('token_status', 'ACTIVE');
+          } catch (_) {}
+        }
+
+        // 2. Sync to employee_device_tokens table
         try {
           final nowIso = DateTime.now().toIso8601String();
           await Supabase.instance.client.from('employee_device_tokens').upsert([

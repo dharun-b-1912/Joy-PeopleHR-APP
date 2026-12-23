@@ -4,4 +4,5 @@
     <color name="notification_accent">#FF1A56DB</color>
     <color name="primary">#FF1A56DB</color>
     <color name="primary_dark">#FF0F3D91</color>
+	<color name="ic_launcher_background">#FFFFFF</color>
 </resources>

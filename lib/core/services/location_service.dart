@@ -8,6 +8,8 @@ import '../../models/hrms_models.dart';
 import '../utils/secure_log.dart';
 import '../utils/validators.dart';
 import 'user_service.dart';
+import 'attendance_service.dart';
+import 'shift_tracking_service.dart';
 import 'push_notification_service.dart';
 import '../../widgets/dialogs/location_prominent_disclosure_dialog.dart';
 
@@ -743,8 +745,10 @@ class LocationService extends ChangeNotifier {
     final isAccuracyTooLow = effectiveAcc > (targetRadius * 2.0);
 
     AttendanceGpsState newState;
-    if (isInside) {
-      newState = isAccuracyTooLow ? AttendanceGpsState.lowAccuracy : AttendanceGpsState.insideRadius;
+    if (isAccuracyTooLow) {
+      newState = AttendanceGpsState.lowAccuracy;
+    } else if (isInside) {
+      newState = AttendanceGpsState.insideRadius;
     } else {
       newState = AttendanceGpsState.outsideRadius;
     }
@@ -770,6 +774,11 @@ class LocationService extends ChangeNotifier {
     }
 
     _transitionTo(newResult);
+
+    // Keep Live Fleet Radar in sync with the exact GPS fix shown in the app
+    if (!position.isMocked && effectiveAcc <= 250.0 && AttendanceService.instance.session.isCheckedIn) {
+      ShiftTrackingService.instance.recordExternalPosition(position);
+    }
 
     final ageSeconds = DateTime.now().difference(position.timestamp).inSeconds;
     secureLog(

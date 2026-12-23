@@ -304,12 +304,10 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     if (isLoggedIn) {
-      final isShiftActive = isCurrentlyWithinShiftWindow();
       // Strict Enterprise Shift-Bound Protocol:
-      // Real-time background GPS tracking strictly runs while employee is CHECKED IN
-      // (via mobile app, face attend, or office biometric punch) AND within their active shift timing.
-      // Upon check-out (or if not yet checked in), GPS tracking terminates/remains idle for employee privacy.
-      if (isCheckedIn && isShiftActive) {
+      // Real-time background GPS tracking runs whenever employee is CHECKED IN
+      // (via mobile app, face attend, or office biometric punch) and has not clocked out.
+      if (isCheckedIn) {
         const status = 'on_duty';
 
         // Sync initial/current position safely
@@ -323,7 +321,7 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
           startShiftTracking();
         }
       } else {
-        // Outside shift hours or not checked in -> clean standby stop
+        // Not checked in -> clean standby stop
         if (_isTracking) {
           stopShiftTracking();
         }
@@ -374,11 +372,21 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
         pos = await Geolocator.getCurrentPosition(
           locationSettings: const LocationSettings(
             accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 12),
+            timeLimit: Duration(seconds: 10),
           ),
         );
       } catch (e2) {
-        secureLog('[ShiftTracking] High-accuracy timeout/error ($e2)');
+        secureLog('[ShiftTracking] High-accuracy timeout/error ($e2), trying medium accuracy...');
+        try {
+          pos = await Geolocator.getCurrentPosition(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.medium,
+              timeLimit: Duration(seconds: 6),
+            ),
+          );
+        } catch (e3) {
+          secureLog('[ShiftTracking] Medium-accuracy timeout/error ($e3)');
+        }
       }
     }
 
@@ -396,10 +404,10 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       return true;
     }
 
-    // 3. Fallback to cached position if it has acceptable accuracy (<= 65m)
+    // 3. Fallback to cached position if it has acceptable accuracy (<= 250m)
     try {
       final lastKnown = await Geolocator.getLastKnownPosition();
-      if (lastKnown != null && lastKnown.accuracy <= maxAcceptableAccuracyMeters) {
+      if (lastKnown != null && lastKnown.accuracy <= 250.0) {
         secureLog('[ShiftTracking] Using verified accurate cached fix: ±${lastKnown.accuracy.toStringAsFixed(1)}m');
         await _recordPosition(
           lastKnown,
@@ -625,6 +633,19 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  /// Records a verified position acquired by LocationService so Home Screen & Fleet Radar never mismatch
+  Future<void> recordExternalPosition(Position pos) async {
+    if (!TenantEntitlementService.instance.isFleetTrackingEnabled) return;
+    final session = AttendanceService.instance.session;
+    if (!session.isCheckedIn || session.isCheckedOut || session.isOnLeave) return;
+    await _recordPosition(
+      pos,
+      isInitial: _lastRecordedPosition == null,
+      isRoutineSync: true,
+      forcedStatus: 'on_duty',
+    );
+  }
+
   /// Evaluates displacement, accuracy, and syncs to Supabase with anti-drift stationary filtering
   Future<void> _recordPosition(
     Position currentPos, {
@@ -672,6 +693,12 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
         (currentPos.longitude >= -122.09 && currentPos.longitude <= -122.07);
     if (isGooglePlexEmulator) {
       secureLog('[ShiftTracking] Rejected default Android emulator Googleplex location');
+      return;
+    }
+
+    // Reject coarse cell-tower fixes (> 250m accuracy) so 2km jumps never pollute live radar
+    if (currentPos.accuracy > 250.0) {
+      secureLog('[ShiftTracking] Rejected coarse GPS fix (accuracy: ${currentPos.accuracy.toStringAsFixed(0)}m)');
       return;
     }
 
@@ -842,7 +869,22 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
             'p_record_trail': false,
           });
         } catch (_) {
-          await _syncLiveLocationViaTelemetry(livePayload);
+          final teleOk = await _syncLiveLocationViaTelemetry(livePayload);
+          if (!teleOk) {
+            try {
+              final token = supabase.auth.currentSession?.accessToken;
+              if (token != null && token.isNotEmpty) {
+                await http.post(
+                  Uri.parse('https://app.joypeoplehr.com/api/tracking/live-ping'),
+                  headers: {
+                    'Authorization': 'Bearer $token',
+                    'Content-Type': 'application/json',
+                  },
+                  body: jsonEncode(livePayload),
+                );
+              }
+            } catch (_) {}
+          }
         }
       }
 
