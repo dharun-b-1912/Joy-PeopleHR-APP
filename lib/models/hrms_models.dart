@@ -813,11 +813,12 @@ enum AttendanceSource {
   static AttendanceSource fromValue(String? raw) {
     if (raw == null) return AttendanceSource.unassigned;
     final s = raw.trim().toUpperCase();
+    // Mobile app check-ins (including JOY FaceAttend) must NOT be misclassified as hardware biometric terminals
+    if (s.contains('FACEATTEND') || s.contains('MOB') || s.contains('APP') || s.contains('GPS') || s.contains('GEOFENCE')) {
+      return AttendanceSource.mobile;
+    }
     if (s.contains('BIO') || s.contains('DEVICE') || s.contains('ADMS') || s.contains('FACE') || s.contains('FINGER')) {
       return AttendanceSource.biometric;
-    }
-    if (s.contains('MOB') || s.contains('APP') || s.contains('GPS') || s.contains('GEOFENCE')) {
-      return AttendanceSource.mobile;
     }
     if (s.contains('MANUAL') || s.contains('ADMIN')) {
       return AttendanceSource.manual;
