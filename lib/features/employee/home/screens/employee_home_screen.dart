@@ -39,6 +39,7 @@ import 'package:flutter/foundation.dart';
 import '../../../face_attend/services/face_attend_service.dart';
 import '../../../face_attend/screens/face_attend_checkin_screen.dart';
 import '../../../face_attend/screens/face_enrolment_screen.dart';
+import '../../../manager/widgets/team_home_summary_card.dart';
 import 'notifications_screen.dart';
 
 class HomeDashboardScreen extends StatefulWidget {
@@ -2181,6 +2182,7 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
                   ),
                 ],
                 AppSpacing.gapXXL,
+                const TeamHomeSummaryCard(),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [

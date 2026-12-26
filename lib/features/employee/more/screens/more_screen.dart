@@ -28,6 +28,10 @@ import '../../../garment/screens/supervisor_garment_hub_screen.dart';
 import '../../../garment/screens/worker_garment_earnings_screen.dart';
 import '../../../face_attend/services/face_attend_service.dart';
 import '../../../face_attend/screens/face_enrolment_screen.dart';
+import '../../../manager/repositories/team_management_repo.dart';
+import '../../../manager/screens/team_hub_screen.dart';
+import '../../../manager/screens/team_approvals_screen.dart';
+import '../../../manager/screens/team_attendance_log_screen.dart';
 
 class MoreScreen extends StatefulWidget {
   const MoreScreen({super.key});
@@ -44,11 +48,21 @@ class _MoreScreenState extends State<MoreScreen> {
     GarmentRepository.instance.checkEntitlement();
     FaceAttendService.instance.fetchTenantStatus();
     TenantEntitlementService.instance.syncFromSupabase();
+    TeamManagementRepo.instance.checkAccess();
   }
 
   void _navigateToModule(BuildContext context, String id) {
     Widget target;
     switch (id) {
+      case 'team_hub':
+        target = const TeamHubScreen();
+        break;
+      case 'team_approvals':
+        target = const TeamApprovalsScreen();
+        break;
+      case 'team_attendance_log':
+        target = const TeamAttendanceLogScreen();
+        break;
       case 'face_attend_enrolment':
         target = const FaceEnrolmentScreen();
         break;
@@ -131,15 +145,57 @@ class _MoreScreenState extends State<MoreScreen> {
         GarmentRepository.instance,
         FaceAttendService.instance,
         TenantEntitlementService.instance,
+        TeamManagementRepo.instance,
       ]),
       builder: (context, _) {
         final controller = MoreModulesController.instance;
         final garmentRepo = GarmentRepository.instance;
         final faceAttend = FaceAttendService.instance;
         final entitlements = TenantEntitlementService.instance;
+        final teamRepo = TeamManagementRepo.instance;
 
         // Categorized modules catalog
         final sections = [
+          if (teamRepo.hasTeamAccess)
+            {
+              'title': 'Team Management',
+              'modules': [
+                {
+                  'id': 'team_hub',
+                  'title': teamRepo.isHrOrAdmin && teamRepo.scopeAllDepartments
+                      ? 'All Departments Hub'
+                      : 'My Team Hub',
+                  'subtitle': 'Assigned team status, dept order & check-in/out',
+                  'icon': CupertinoIcons.person_3_fill,
+                  'bg': AppColors.mintBg,
+                  'fg': AppColors.mintFg,
+                  'badge': '${teamRepo.summary.present}/${teamRepo.summary.total} In',
+                  'badgeType': StatusType.success,
+                },
+                {
+                  'id': 'team_approvals',
+                  'title': 'Approvals Inbox',
+                  'subtitle': 'Leave, Regularization, OT & WFH requests',
+                  'icon': CupertinoIcons.checkmark_seal_fill,
+                  'bg': AppColors.peachBg,
+                  'fg': AppColors.peachFg,
+                  'badge': teamRepo.summary.pendingApprovals > 0
+                      ? '${teamRepo.summary.pendingApprovals} Pending'
+                      : null,
+                  'badgeType': StatusType.warning,
+                },
+                {
+                  'id': 'team_attendance_log',
+                  'title': 'Team Attendance Log',
+                  'subtitle': 'Daily date-wise IN/OUT audit & hours',
+                  'icon': CupertinoIcons.calendar_badge_plus,
+                  'bg': AppColors.skyBg,
+                  'fg': AppColors.skyFg,
+                  'badge': null,
+                  'badgeType': StatusType.info,
+                },
+              ],
+            },
           if (faceAttend.status.isEntitled && faceAttend.status.employeeFaceEnabled)
             {
               'title': 'JOY FaceAttend',
@@ -389,6 +445,7 @@ class _MoreScreenState extends State<MoreScreen> {
                 GarmentRepository.instance.checkEntitlement(),
                 FaceAttendService.instance.fetchTenantStatus(),
                 TenantEntitlementService.instance.syncFromSupabase(forceRefresh: true),
+                TeamManagementRepo.instance.checkAccess(forceRefresh: true),
                 controller.loadAllData(),
               ]);
             },

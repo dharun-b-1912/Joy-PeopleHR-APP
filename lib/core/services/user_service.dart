@@ -11,6 +11,7 @@ import 'employee_realtime_service.dart';
 import 'location_service.dart';
 import 'notification_realtime_service.dart';
 import 'tenant_entitlement_service.dart';
+import '../../features/manager/repositories/team_management_repo.dart';
 
 class UserService extends ChangeNotifier {
   static final UserService instance = UserService._internal();
@@ -325,6 +326,7 @@ class UserService extends ChangeNotifier {
       NotificationRealtimeService.instance.unsubscribe();
       LocationService.instance.unsubscribeRealtime();
       TenantEntitlementService.instance.reset();
+      TeamManagementRepo.instance.resetOnLogout();
     }
 
     notifyListeners();
