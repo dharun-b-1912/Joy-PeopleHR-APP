@@ -89,11 +89,18 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
 
-        // If session is expired, refresh it proactively
+        // If session is expired, refresh it proactively and persist rotated token to SharedPreferences
         if (session != null && session.isExpired) {
           try {
-            final refreshed = await auth.refreshSession();
+            final refreshed = await auth.refreshSession().timeout(const Duration(seconds: 8));
             session = refreshed.session ?? auth.currentSession;
+            if (session != null) {
+              final prefs = await SharedPreferences.getInstance();
+              final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+              final encoded = jsonEncode(session.toJson());
+              await prefs.setString(tokenKey, encoded);
+              await prefs.setString("flutter.$tokenKey", encoded);
+            }
           } catch (refreshErr) {
             secureLog('[ShiftTracking] Session refresh attempt notice: $refreshErr');
           }

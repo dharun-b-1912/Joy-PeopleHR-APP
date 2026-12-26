@@ -228,8 +228,17 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
     }
     if (supabase.auth.currentSession?.isExpired == true) {
       try {
-        await supabase.auth.refreshSession();
-      } catch (_) {}
+        final refreshRes = await supabase.auth.refreshSession().timeout(const Duration(seconds: 8));
+        final fresh = refreshRes.session ?? supabase.auth.currentSession;
+        if (fresh != null) {
+          final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+          final encoded = jsonEncode(fresh.toJson());
+          await prefs.setString(tokenKey, encoded);
+          await prefs.setString("flutter.$tokenKey", encoded);
+        }
+      } catch (refreshErr) {
+        secureLog('[PushNotificationService] Background token refresh notice: $refreshErr');
+      }
     }
 
     String? empId = data['employee_id']?.toString();

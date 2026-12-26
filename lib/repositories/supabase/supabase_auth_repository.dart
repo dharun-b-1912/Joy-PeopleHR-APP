@@ -315,6 +315,24 @@ class SupabaseAuthRepository implements IAuthRepository {
           }
           secureLog('[Auth] Token refresh successful for ${session?.user.email}');
         } on AuthException catch (authErr) {
+          final errMsg = authErr.message.toLowerCase();
+          // If a background isolate rotated the refresh token first, reload SharedPreferences and recover ONCE before signing out
+          if (errMsg.contains('already used') || errMsg.contains('invalid refresh token')) {
+            try {
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.reload();
+              final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
+              final latestRaw = prefs.getString(tokenKey) ?? prefs.getString("flutter.$tokenKey");
+              if (latestRaw != null && latestRaw.trim().isNotEmpty) {
+                final recovered = await _client.auth.recoverSession(latestRaw);
+                if (recovered.session != null && !recovered.session!.isExpired) {
+                  session = recovered.session;
+                  secureLog('[Auth] Recovered fresh rotated session from SharedPreferences — avoided forced logout!');
+                  if (cachedUser != null) return cachedUser;
+                }
+              }
+            } catch (_) {}
+          }
           secureLog('[Auth] Refresh token rejected by server: ${authErr.message}');
           await UserService.instance.clearUser(explicitLogout: false);
           try {
