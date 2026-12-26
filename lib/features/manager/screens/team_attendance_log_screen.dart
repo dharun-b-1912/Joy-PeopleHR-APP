@@ -44,6 +44,8 @@ class _TeamAttendanceLogScreenState extends State<TeamAttendanceLogScreen> {
       listenable: _repo,
       builder: (context, _) {
         final dateLabel = TeamDateFmt.dayHeader(_repo.selectedDate);
+        final today = DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
+        final isToday = !_repo.selectedDate.isBefore(today);
         final list = _repo.orderedMembers;
         final s = _repo.summary;
 
@@ -82,8 +84,12 @@ class _TeamAttendanceLogScreenState extends State<TeamAttendanceLogScreen> {
                         ),
                       ),
                       IconButton(
-                        icon: const Icon(CupertinoIcons.chevron_right, size: 18),
-                        onPressed: () => _shiftDay(1),
+                        icon: Icon(
+                          CupertinoIcons.chevron_right,
+                          size: 18,
+                          color: isToday ? AppColors.textMuted.withValues(alpha: 0.35) : AppColors.textPrimary,
+                        ),
+                        onPressed: isToday ? null : () => _shiftDay(1),
                       ),
                     ],
                   ),
@@ -92,17 +98,17 @@ class _TeamAttendanceLogScreenState extends State<TeamAttendanceLogScreen> {
               const SizedBox(height: 8),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: AppSpacing.screenHorizontal),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      '${s.present} Present  •  ${s.late} Late  •  ${s.absent} Absent  •  ${s.onLeave} Leave',
-                      style: AppTypography.caption.copyWith(
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.textMuted,
-                      ),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: Text(
+                    '${s.present} Present  •  ${s.late} Late  •  ${s.absent} Absent  •  ${s.onLeave} Leave',
+                    style: AppTypography.caption.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.textMuted,
                     ),
-                  ],
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
               const SizedBox(height: 8),

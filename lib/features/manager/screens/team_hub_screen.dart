@@ -24,7 +24,9 @@ class _TeamHubScreenState extends State<TeamHubScreen> {
   @override
   void initState() {
     super.initState();
-    _repo.checkAccess(forceRefresh: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _repo.checkAccess(forceRefresh: true);
+    });
   }
 
   String _fmtTime(DateTime? dt) => TeamDateFmt.time12h(dt);
@@ -283,13 +285,17 @@ class _TeamHubScreenState extends State<TeamHubScreen> {
                           padding: const EdgeInsets.only(left: 4, top: 6, bottom: 8),
                           child: Row(
                             children: [
-                              Text(
-                                entry.key.toUpperCase(),
-                                style: AppTypography.caption.copyWith(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: 1.0,
-                                  color: AppColors.textMuted,
+                              Flexible(
+                                child: Text(
+                                  entry.key.toUpperCase(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppTypography.caption.copyWith(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 1.0,
+                                    color: AppColors.textMuted,
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 6),

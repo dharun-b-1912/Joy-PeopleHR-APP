@@ -20,7 +20,9 @@ class _TeamApprovalsScreenState extends State<TeamApprovalsScreen> {
   @override
   void initState() {
     super.initState();
-    _repo.loadApprovals();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _repo.loadApprovals();
+    });
   }
 
   Future<void> _handleDecision(TeamApprovalItem item, bool approve) async {

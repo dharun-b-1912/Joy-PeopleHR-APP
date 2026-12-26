@@ -31,6 +31,8 @@ class TeamManagementRepo extends ChangeNotifier {
   List<TeamApprovalItem> approvals = [];
   DateTime selectedDate = DateTime.now();
   RealtimeChannel? _realtimeChannel;
+  Timer? _realtimeDebounce;
+  int _teamLoadSeq = 0;
 
   TeamSummary get summary => TeamSummary.fromMembers(members, approvals.length);
 
@@ -213,6 +215,7 @@ class TeamManagementRepo extends ChangeNotifier {
   /// along with department, designation, and attendance for [date].
   Future<void> loadTeamForDate(DateTime date) async {
     if (!SupabaseConfig.isConfigured) return;
+    final seq = ++_teamLoadSeq;
     selectedDate = DateTime(date.year, date.month, date.day);
     isLoading = true;
     lastError = null;
@@ -366,13 +369,17 @@ class TeamManagementRepo extends ChangeNotifier {
         );
       }
 
+      if (seq != _teamLoadSeq) return; // Discard stale response from rapid date switching
       members = built;
     } catch (e) {
+      if (seq != _teamLoadSeq) return;
       lastError = e.toString();
       secureLog('[TeamRepo] loadTeamForDate error: $e');
     } finally {
-      isLoading = false;
-      notifyListeners();
+      if (seq == _teamLoadSeq) {
+        isLoading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -605,10 +612,19 @@ class TeamManagementRepo extends ChangeNotifier {
         }
       }
 
+      final orgId = _myOrgId;
+      if (orgId == null || orgId.isEmpty) {
+        lastError = 'Missing organization context';
+        notifyListeners();
+        return false;
+      }
+
       await _client
           .from(item.sourceTable)
           .update(payload)
-          .eq('id', item.id);
+          .eq('id', item.id)
+          .eq('organization_id', orgId)
+          .eq('employee_id', item.employeeUuid);
 
       // Trigger FCM push notification to the employee (best-effort)
       final statusWord = approve ? 'Approved' : 'Rejected';
@@ -665,6 +681,15 @@ class TeamManagementRepo extends ChangeNotifier {
     }
   }
 
+  void _scheduleRealtimeRefresh({required bool refreshApprovals}) {
+    _realtimeDebounce?.cancel();
+    _realtimeDebounce = Timer(const Duration(milliseconds: 1200), () {
+      if (!hasTeamAccess) return;
+      loadTeamForDate(selectedDate);
+      if (refreshApprovals) loadApprovals();
+    });
+  }
+
   void _ensureRealtimeSubscribed() {
     if (_realtimeChannel != null || _myOrgId == null) return;
     try {
@@ -680,7 +705,7 @@ class TeamManagementRepo extends ChangeNotifier {
               column: 'organization_id',
               value: orgId,
             ),
-            callback: (_) => loadTeamForDate(selectedDate),
+            callback: (_) => _scheduleRealtimeRefresh(refreshApprovals: false),
           )
           .onPostgresChanges(
             event: PostgresChangeEvent.all,
@@ -691,7 +716,7 @@ class TeamManagementRepo extends ChangeNotifier {
               column: 'organization_id',
               value: orgId,
             ),
-            callback: (_) => loadApprovals(),
+            callback: (_) => _scheduleRealtimeRefresh(refreshApprovals: true),
           )
           .subscribe();
     } catch (e) {
@@ -700,8 +725,19 @@ class TeamManagementRepo extends ChangeNotifier {
   }
 
   void resetOnLogout() {
-    _realtimeChannel?.unsubscribe();
-    _realtimeChannel = null;
+    _realtimeDebounce?.cancel();
+    _realtimeDebounce = null;
+    if (_realtimeChannel != null) {
+      try {
+        _client.removeChannel(_realtimeChannel!);
+      } catch (_) {
+        try {
+          _realtimeChannel?.unsubscribe();
+        } catch (_) {}
+      }
+      _realtimeChannel = null;
+    }
+    _teamLoadSeq++;
     hasCheckedAccess = false;
     hasTeamAccess = false;
     isHrOrAdmin = false;

@@ -124,7 +124,14 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
-      final activeOrgId = (prefs.getString('sp_bg_tracking_org_id_v1') ?? '').trim();
+      var activeOrgId = (prefs.getString('sp_bg_tracking_org_id_v1') ?? '').trim();
+      if (activeOrgId.isEmpty) {
+        final cachedUserRaw = prefs.getString('sp_cached_user_model_v1');
+        if (cachedUserRaw != null && cachedUserRaw.trim().isNotEmpty) {
+          final parsed = jsonDecode(cachedUserRaw) as Map<String, dynamic>;
+          activeOrgId = (parsed['organization_id'] ?? parsed['company_id'] ?? '').toString().trim();
+        }
+      }
       if (activeOrgId.isNotEmpty && msgOrgId != activeOrgId) {
         secureLog('[PushNotificationService] Dropped cross-org background message ($msgOrgId != $activeOrgId)');
         return;

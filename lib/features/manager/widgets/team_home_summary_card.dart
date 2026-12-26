@@ -20,7 +20,9 @@ class _TeamHomeSummaryCardState extends State<TeamHomeSummaryCard> {
   @override
   void initState() {
     super.initState();
-    _repo.checkAccess();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _repo.checkAccess();
+    });
   }
 
   @override

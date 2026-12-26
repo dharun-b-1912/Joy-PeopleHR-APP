@@ -78,15 +78,19 @@ class _ApprovalActionSheetState extends State<ApprovalActionSheet> {
     final item = widget.item;
 
     return Container(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(context).size.height * 0.88,
+      ),
       padding: EdgeInsets.fromLTRB(20, 14, 20, 20 + bottomInset),
       decoration: const BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
           Center(
             child: Container(
               width: 38,
@@ -225,6 +229,7 @@ class _ApprovalActionSheetState extends State<ApprovalActionSheet> {
             ),
           ),
         ],
+        ),
       ),
     );
   }
