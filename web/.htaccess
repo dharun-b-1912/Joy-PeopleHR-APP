@@ -1,3 +1,8 @@
+# Prevent inheriting CloudLinux Passenger Node.js config from parent joypeoplehr.com/.htaccess
+<IfModule mod_passenger.c>
+  PassengerEnabled off
+</IfModule>
+
 <IfModule mod_rewrite.c>
   RewriteEngine On
   RewriteBase /
