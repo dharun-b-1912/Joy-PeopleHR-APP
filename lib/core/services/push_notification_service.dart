@@ -17,6 +17,7 @@ import '../../widgets/notification_banner.dart';
 import '../utils/haptic_vibrator.dart';
 import '../utils/secure_log.dart';
 import 'local_notification_store.dart';
+import 'session_refresh_guard.dart';
 import 'user_service.dart';
 
 /// In-memory timestamp cache for deduplicating repeated push notifications across isolates
@@ -39,6 +40,9 @@ bool _isNotificationDebounced(String dedupKey) {
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  try {
+    WidgetsFlutterBinding.ensureInitialized();
+  } catch (_) {}
   try {
     await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   } catch (_) {}
@@ -112,6 +116,20 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   if (_isNotificationDebounced(dedupKey)) {
     secureLog('[PushNotificationService] Suppressed duplicate background alert for key: $dedupKey');
     return;
+  }
+
+  // Cross-org isolation in headless background isolate
+  final msgOrgId = message.data['organization_id']?.toString().trim() ?? '';
+  if (msgOrgId.isNotEmpty) {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final activeOrgId = (prefs.getString('sp_bg_tracking_org_id_v1') ?? '').trim();
+      if (activeOrgId.isNotEmpty && msgOrgId != activeOrgId) {
+        secureLog('[PushNotificationService] Dropped cross-org background message ($msgOrgId != $activeOrgId)');
+        return;
+      }
+    } catch (_) {}
   }
 
   // Always persist verified background notifications so the bell tray has them when the app is opened
@@ -213,12 +231,13 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
 
     final supabase = Supabase.instance.client;
     final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
 
-    // Recover authenticated Supabase session in headless background isolate so RLS permits writes
+    // Recover authenticated Supabase session in headless background isolate using shared guard
+    // so main and background isolates never race on single-use rotating refresh tokens.
     if (supabase.auth.currentSession == null) {
       try {
-        final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-        final rawToken = prefs.getString(tokenKey);
+        final rawToken = await SessionRefreshGuard.readStoredSessionRaw();
         if (rawToken != null && rawToken.trim().isNotEmpty) {
           await supabase.auth.recoverSession(rawToken);
         }
@@ -228,14 +247,7 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
     }
     if (supabase.auth.currentSession?.isExpired == true) {
       try {
-        final refreshRes = await supabase.auth.refreshSession().timeout(const Duration(seconds: 8));
-        final fresh = refreshRes.session ?? supabase.auth.currentSession;
-        if (fresh != null) {
-          final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-          final encoded = jsonEncode(fresh.toJson());
-          await prefs.setString(tokenKey, encoded);
-          await prefs.setString("flutter.$tokenKey", encoded);
-        }
+        await SessionRefreshGuard.refreshSafely(supabase);
       } catch (refreshErr) {
         secureLog('[PushNotificationService] Background token refresh notice: $refreshErr');
       }
@@ -250,18 +262,32 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
       orgId = prefs.getString('sp_bg_tracking_org_id_v1');
     }
 
-    // If employee_id is not in data payload or prefs, attempt to resolve from current authenticated session
+    // If employee_id is not in data payload or prefs, resolve via user_profiles.auth_user_id -> employees.user_id
     if (empId == null || empId.isEmpty) {
       final authUid = supabase.auth.currentUser?.id;
       if (authUid != null && authUid.isNotEmpty) {
-        final empRes = await supabase
-            .from('employees')
-            .select('id, organization_id')
-            .eq('user_id', authUid)
-            .maybeSingle();
-        if (empRes != null) {
-          empId = empRes['id']?.toString();
-          orgId ??= empRes['organization_id']?.toString();
+        try {
+          String profileId = authUid;
+          final profRes = await supabase
+              .from('user_profiles')
+              .select('id, organization_id')
+              .or('auth_user_id.eq.$authUid,id.eq.$authUid')
+              .maybeSingle();
+          if (profRes != null) {
+            profileId = profRes['id']?.toString() ?? authUid;
+            orgId ??= profRes['organization_id']?.toString();
+          }
+          final empRes = await supabase
+              .from('employees')
+              .select('id, organization_id')
+              .or('user_id.eq.$profileId,user_id.eq.$authUid')
+              .maybeSingle();
+          if (empRes != null) {
+            empId = empRes['id']?.toString();
+            orgId ??= empRes['organization_id']?.toString();
+          }
+        } catch (resolveErr) {
+          secureLog('[PushNotificationService] Background employee resolve notice: $resolveErr');
         }
       }
     }
@@ -270,7 +296,10 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
       secureLog('[PushNotificationService] Background location wakeup rejected (unresolved or demo employee ID: $empId)');
       return;
     }
-    orgId ??= '0c621892-e938-4707-9957-13534ea32c19';
+    if (orgId == null || orgId.isEmpty) {
+      secureLog('[PushNotificationService] Background location wakeup rejected (unresolved organization_id for emp: $empId)');
+      return;
+    }
 
     if (!isStart) {
       // Check-out / Stop shift tracking: mark status as clocked_out

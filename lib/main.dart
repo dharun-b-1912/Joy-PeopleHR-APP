@@ -26,6 +26,7 @@ import 'package:workforce_os/repositories/supabase/supabase_auth_repository.dart
 import 'package:workforce_os/widgets/floating_bottom_nav.dart';
 import 'package:workforce_os/widgets/live_shift_tracking_overlay.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'firebase_options.dart';
 import 'package:workforce_os/core/services/push_notification_service.dart';
@@ -211,6 +212,10 @@ Future<void> _initializePlatformServices() async {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
     );
+    if (!kIsWeb) {
+      // Register background isolate handler immediately after Firebase init
+      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+    }
     await CrashReportingService.instance.initialize();
     logProcess('FIREBASE', 'Initialized with Crashlytics');
   } catch (e) {
