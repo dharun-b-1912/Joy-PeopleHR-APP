@@ -1,4 +1,6 @@
 import '../../../../widgets/dialogs/location_prominent_disclosure_dialog.dart';
+import '../../../../widgets/dialogs/region_mismatch_dialog.dart';
+import '../../../../core/services/attendance_time_service.dart';
 import '../../../../core/services/shift_duration_calculator.dart';
 import 'dart:async';
 import 'package:flutter/cupertino.dart';
@@ -632,6 +634,13 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
         );
       }
       return;
+    }
+
+    // Ask traveling employees (e.g. UAE vs India) which region applies before punching in
+    if (AttendanceTimeService.isRegionMismatch() &&
+        AttendanceTimeService.activeTravelTimezone == null &&
+        mounted) {
+      await RegionMismatchDialog.show(context);
     }
 
     final result = await AttendanceService.instance.performCheckIn(

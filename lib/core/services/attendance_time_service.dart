@@ -4,17 +4,184 @@
 // Enforces UTC Database Contract with Authoritative Organization Timezone Rendering
 // ============================================================================
 
+import 'package:shared_preferences/shared_preferences.dart';
 import '../utils/secure_log.dart';
 
 class AttendanceTimeService {
   static const String defaultTimezone = 'Asia/Kolkata';
   static const Duration istOffset = Duration(hours: 5, minutes: 30);
+  static const String _kTravelTzKey = 'sp_travel_timezone_override_v1';
+  static const String _kTravelTzExpiryKey = 'sp_travel_timezone_override_expiry_v1';
 
-  /// Resolves the timezone offset for a configured timezone identifier
-  static Duration getOffset([String? timezone]) {
-    final tz = (timezone ?? defaultTimezone).toLowerCase();
+  static String? _cachedTravelTimezone;
+
+  /// Active temporary travel timezone override (e.g. 'Asia/Dubai'), if set and unexpired.
+  static String? get activeTravelTimezone => _cachedTravelTimezone;
+
+  /// Loads any persisted temporary travel timezone override on app start.
+  static Future<String?> loadTravelTimezoneOverride() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final tz = prefs.getString(_kTravelTzKey);
+      final expIso = prefs.getString(_kTravelTzExpiryKey);
+      if (tz == null || tz.trim().isEmpty) {
+        _cachedTravelTimezone = null;
+        return null;
+      }
+      if (expIso != null && expIso.trim().isNotEmpty) {
+        final exp = DateTime.tryParse(expIso);
+        if (exp != null && DateTime.now().toUtc().isAfter(exp)) {
+          await clearTravelTimezoneOverride();
+          return null;
+        }
+      }
+      _cachedTravelTimezone = tz.trim();
+      return _cachedTravelTimezone;
+    } catch (_) {
+      return _cachedTravelTimezone;
+    }
+  }
+
+  /// Sets a temporary travel timezone override (defaults to 24h auto-expiry unless overridden).
+  static Future<void> setTravelTimezoneOverride(
+    String ianaTimezone, {
+    Duration duration = const Duration(hours: 24),
+  }) async {
+    _cachedTravelTimezone = ianaTimezone.trim();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kTravelTzKey, _cachedTravelTimezone!);
+      await prefs.setString(
+        _kTravelTzExpiryKey,
+        DateTime.now().toUtc().add(duration).toIso8601String(),
+      );
+    } catch (_) {}
+  }
+
+  /// Clears any active temporary travel timezone override.
+  static Future<void> clearTravelTimezoneOverride() async {
+    _cachedTravelTimezone = null;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_kTravelTzKey);
+      await prefs.remove(_kTravelTzExpiryKey);
+    } catch (_) {}
+  }
+
+  /// Infers an IANA timezone identifier from the current device clock offset.
+  static String detectDeviceTimezone([DateTime? sample]) {
+    final offsetMins = (sample ?? DateTime.now()).timeZoneOffset.inMinutes;
+    switch (offsetMins) {
+      case 330:
+        return 'Asia/Kolkata';
+      case 240:
+        return 'Asia/Dubai';
+      case 180:
+        return 'Asia/Riyadh';
+      case 300:
+        return 'Asia/Karachi';
+      case 360:
+        return 'Asia/Dhaka';
+      case 480:
+        return 'Asia/Singapore';
+      case 0:
+        return 'UTC';
+      case 60:
+        return 'Europe/Berlin';
+      case -300:
+        return 'America/New_York';
+      case -480:
+        return 'America/Los_Angeles';
+      default:
+        final hrs = offsetMins ~/ 60;
+        final mins = (offsetMins.abs() % 60);
+        final sign = offsetMins >= 0 ? '+' : '-';
+        return 'UTC$sign${hrs.abs().toString().padLeft(2, '0')}:${mins.toString().padLeft(2, '0')}';
+    }
+  }
+
+  /// Returns true when the device timezone offset differs from the assigned org timezone offset.
+  static bool isRegionMismatch({String? assignedTimezone, DateTime? sample}) {
+    final assignedOffset = getOffset(assignedTimezone ?? defaultTimezone).inMinutes;
+    final deviceOffset = (sample ?? DateTime.now()).timeZoneOffset.inMinutes;
+    return assignedOffset != deviceOffset;
+  }
+
+  /// Short timezone badge for attendance cards & admin views (e.g. GST, IST, AST, SGT).
+  static String getTimezoneBadge([String? timezone]) {
+    final tz = (timezone ?? _cachedTravelTimezone ?? defaultTimezone).toLowerCase();
+    if (tz.contains('dubai') || tz.contains('abu_dhabi') || tz.contains('uae') || tz.contains('gst') || tz.contains('muscat')) {
+      return 'GST';
+    }
     if (tz.contains('kolkata') || tz.contains('ist') || tz.contains('india') || tz.contains('calcutta')) {
-      return istOffset;
+      return 'IST';
+    }
+    if (tz.contains('riyadh') || tz.contains('qatar') || tz.contains('doha') || tz.contains('kuwait') || tz.contains('bahrain')) {
+      return 'AST';
+    }
+    if (tz.contains('singapore') || tz.contains('kuala_lumpur') || tz.contains('sgt')) {
+      return 'SGT';
+    }
+    if (tz.contains('london') || tz == 'utc' || tz == 'gmt') {
+      return 'UTC';
+    }
+    return tz.toUpperCase();
+  }
+
+  /// Friendly label for mismatch prompts (e.g. "UAE (GST, UTC+4:00)").
+  static String friendlyRegionLabel(String timezone) {
+    final offset = getOffset(timezone);
+    final sign = offset.isNegative ? '-' : '+';
+    final h = offset.inHours.abs();
+    final m = (offset.inMinutes.abs() % 60).toString().padLeft(2, '0');
+    final badge = getTimezoneBadge(timezone);
+    final tz = timezone.toLowerCase();
+    String country = timezone;
+    if (tz.contains('dubai') || tz.contains('abu_dhabi') || tz.contains('uae')) {
+      country = 'UAE';
+    } else if (tz.contains('kolkata') || tz.contains('india') || tz.contains('calcutta')) {
+      country = 'India';
+    } else if (tz.contains('riyadh') || tz.contains('saudi')) {
+      country = 'Saudi Arabia';
+    } else if (tz.contains('singapore')) {
+      country = 'Singapore';
+    } else if (tz.contains('london')) {
+      country = 'UK';
+    }
+    return '$country ($badge, UTC$sign$h:$m)';
+  }
+
+  /// Resolves the timezone offset for an IANA / region timezone identifier.
+  /// Priority when omitted: active travel override -> default Asia/Kolkata.
+  static Duration getOffset([String? timezone]) {
+    final tz = (timezone ?? _cachedTravelTimezone ?? defaultTimezone).toLowerCase().trim();
+    if (tz.contains('dubai') || tz.contains('abu_dhabi') || tz.contains('uae') || tz.contains('muscat') || tz.contains('gst') || tz == 'utc+04:00' || tz == 'utc+4') {
+      return const Duration(hours: 4);
+    }
+    if (tz.contains('riyadh') || tz.contains('doha') || tz.contains('qatar') || tz.contains('kuwait') || tz.contains('bahrain') || tz.contains('ast') || tz == 'utc+03:00' || tz == 'utc+3') {
+      return const Duration(hours: 3);
+    }
+    if (tz.contains('singapore') || tz.contains('kuala_lumpur') || tz.contains('sgt') || tz == 'utc+08:00' || tz == 'utc+8') {
+      return const Duration(hours: 8);
+    }
+    if (tz.contains('karachi') || tz == 'utc+05:00' || tz == 'utc+5') {
+      return const Duration(hours: 5);
+    }
+    if (tz.contains('dhaka') || tz == 'utc+06:00' || tz == 'utc+6') {
+      return const Duration(hours: 6);
+    }
+    if (tz == 'utc' || tz == 'gmt' || tz == 'etc/utc' || tz.contains('london')) {
+      return Duration.zero;
+    }
+    if (tz.contains('berlin') || tz.contains('paris') || tz.contains('cet') || tz == 'utc+01:00' || tz == 'utc+1') {
+      return const Duration(hours: 1);
+    }
+    final customMatch = RegExp(r'^utc([+-])(\d{1,2})(?::?(\d{2}))?$').firstMatch(tz);
+    if (customMatch != null) {
+      final sign = customMatch.group(1) == '-' ? -1 : 1;
+      final h = int.parse(customMatch.group(2)!);
+      final m = customMatch.group(3) != null ? int.parse(customMatch.group(3)!) : 0;
+      return Duration(minutes: sign * (h * 60 + m));
     }
     return istOffset; // Default to India Standard Time (UTC+05:30)
   }

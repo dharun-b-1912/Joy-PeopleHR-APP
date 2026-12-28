@@ -8,6 +8,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:workforce_os/core/config/supabase_config.dart';
 import 'package:workforce_os/core/services/attendance_service.dart';
+import 'package:workforce_os/core/services/attendance_time_service.dart';
 import 'package:workforce_os/core/services/location_service.dart';
 import 'package:workforce_os/core/services/shift_tracking_service.dart';
 import 'package:workforce_os/core/services/background_tracking_service.dart';
@@ -230,6 +231,7 @@ Future<void> _initializePlatformServices() async {
   }
 
   logProcess('SERVICES', 'Initializing AttendanceService, LocationService & ShiftTrackingService');
+  await AttendanceTimeService.loadTravelTimezoneOverride();
   AttendanceService.instance.initializeSession();
   LocationService.instance.initialize();
   ShiftTrackingService.instance.initialize();

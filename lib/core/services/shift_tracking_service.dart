@@ -10,7 +10,9 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../config/supabase_config.dart';
 import '../utils/secure_log.dart';
 import 'attendance_service.dart';
+import 'attendance_time_service.dart';
 import 'background_tracking_service.dart';
+import 'session_refresh_guard.dart';
 import 'tenant_entitlement_service.dart';
 import 'user_service.dart';
 
@@ -35,6 +37,9 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Maximum GPS accuracy uncertainty acceptable to accumulate distance (65 meters — industry standard for smartphone road tracking)
   static const double maxAcceptableAccuracyMeters = 65.0;
+
+  /// Maximum GPS accuracy uncertainty acceptable to record breadcrumb trail waypoints (120m covers urban/indoor travel fixes like Dubai)
+  static const double maxTrailAccuracyMeters = 120.0;
 
   StreamSubscription<Position>? _positionSub;
   Timer? _stationaryHeartbeatTimer;
@@ -74,12 +79,10 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
         final auth = Supabase.instance.client.auth;
         var session = auth.currentSession;
 
-        // If session is null, attempt recovery from persisted local storage
+        // If session is null, attempt recovery from persisted local storage via shared guard
         if (session == null) {
           try {
-            final prefs = await SharedPreferences.getInstance();
-            final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-            final rawToken = prefs.getString(tokenKey);
+            final rawToken = await SessionRefreshGuard.readStoredSessionRaw();
             if (rawToken != null && rawToken.trim().isNotEmpty) {
               final recoveredRes = await auth.recoverSession(rawToken);
               session = recoveredRes.session;
@@ -89,18 +92,10 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
 
-        // If session is expired, refresh it proactively and persist rotated token to SharedPreferences
+        // If session is expired, refresh safely via single-flight guard so background isolates never race on rotating tokens
         if (session != null && session.isExpired) {
           try {
-            final refreshed = await auth.refreshSession().timeout(const Duration(seconds: 8));
-            session = refreshed.session ?? auth.currentSession;
-            if (session != null) {
-              final prefs = await SharedPreferences.getInstance();
-              final tokenKey = "sb-${Uri.parse(SupabaseConfig.url).host.split(".").first}-auth-token";
-              final encoded = jsonEncode(session.toJson());
-              await prefs.setString(tokenKey, encoded);
-              await prefs.setString("flutter.$tokenKey", encoded);
-            }
+            session = await SessionRefreshGuard.refreshSafely(Supabase.instance.client);
           } catch (refreshErr) {
             secureLog('[ShiftTracking] Session refresh attempt notice: $refreshErr');
           }
@@ -901,7 +896,8 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       // - Stationary jitter NEVER inserts breadcrumb points.
       // - Genuine shift start (isInitial) OR actual transit (isMoving with displacement >= 20m or distance from anchor >= 25m)
       final bool hasRealMovement = displacement >= minDisplacementMeters || distanceFromAnchor >= 25.0;
-      final bool shouldRecordTrail = isAccurateFix &&
+      final bool isTrailAccurateFix = currentPos.accuracy <= maxTrailAccuracyMeters;
+      final bool shouldRecordTrail = isTrailAccurateFix &&
           !isHeartbeat &&
           (isInitial || (isMoving && hasRealMovement));
 
@@ -922,6 +918,8 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
             'is_heartbeat': isHeartbeat,
             'status': status,
             'is_charging': isCharging,
+            'timezone': AttendanceTimeService.activeTravelTimezone ?? AttendanceTimeService.detectDeviceTimezone(),
+            'device_tz_offset_mins': DateTime.now().timeZoneOffset.inMinutes,
           },
         };
 
