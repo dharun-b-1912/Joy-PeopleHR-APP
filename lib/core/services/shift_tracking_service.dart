@@ -359,36 +359,26 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
 
-    // 1. High-accuracy satellite hardware acquisition (prioritize best precision)
+    // 1. Balanced medium-accuracy GPS acquisition (saves battery vs bestForNavigation)
     Position? pos;
     try {
       pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.bestForNavigation,
-          timeLimit: Duration(seconds: 20),
+          accuracy: LocationAccuracy.medium,
+          timeLimit: Duration(seconds: 10),
         ),
       );
     } catch (e) {
-      secureLog('[ShiftTracking] Navigation-accuracy GPS timeout/error ($e), trying high accuracy...');
+      secureLog('[ShiftTracking] Medium-accuracy GPS timeout/error ($e), trying low accuracy...');
       try {
         pos = await Geolocator.getCurrentPosition(
           locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 10),
+            accuracy: LocationAccuracy.low,
+            timeLimit: Duration(seconds: 6),
           ),
         );
       } catch (e2) {
-        secureLog('[ShiftTracking] High-accuracy timeout/error ($e2), trying medium accuracy...');
-        try {
-          pos = await Geolocator.getCurrentPosition(
-            locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.medium,
-              timeLimit: Duration(seconds: 6),
-            ),
-          );
-        } catch (e3) {
-          secureLog('[ShiftTracking] Medium-accuracy timeout/error ($e3)');
-        }
+        secureLog('[ShiftTracking] Low-accuracy timeout/error ($e2)');
       }
     }
 
