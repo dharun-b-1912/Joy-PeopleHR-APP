@@ -16,6 +16,7 @@ import '../../firebase_options.dart';
 import '../../widgets/notification_banner.dart';
 import '../utils/haptic_vibrator.dart';
 import '../utils/secure_log.dart';
+import 'device_health_reporter.dart';
 import 'local_notification_store.dart';
 import 'session_refresh_guard.dart';
 import 'user_service.dart';
@@ -225,23 +226,11 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
       }
     } catch (_) {}
 
-    final perm = await Geolocator.checkPermission();
-    if (perm != LocationPermission.always && perm != LocationPermission.whileInUse) {
-      secureLog('[PushNotificationService] Background location wakeup: permission not granted');
-      return;
-    }
-    final isGpsOn = await Geolocator.isLocationServiceEnabled();
-    if (!isGpsOn) {
-      secureLog('[PushNotificationService] Background location wakeup: GPS is turned off on device');
-      return;
-    }
-
     final supabase = Supabase.instance.client;
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
 
-    // Recover authenticated Supabase session in headless background isolate using shared guard
-    // so main and background isolates never race on single-use rotating refresh tokens.
+    // Recover session before checking/reporting health so RLS allows diagnostic updates
     if (supabase.auth.currentSession == null) {
       try {
         final rawToken = await SessionRefreshGuard.readStoredSessionRaw();
@@ -259,6 +248,40 @@ Future<void> _handleBackgroundLocationWakeup(Map<String, dynamic> data, {require
         secureLog('[PushNotificationService] Background token refresh notice: $refreshErr');
       }
     }
+
+    final diagEmpId = (data['employee_id']?.toString().isNotEmpty == true)
+        ? data['employee_id'].toString()
+        : (prefs.getString('sp_bg_tracking_emp_id_v1') ?? '');
+    final diagOrgId = (data['organization_id']?.toString().isNotEmpty == true)
+        ? data['organization_id'].toString()
+        : (prefs.getString('sp_bg_tracking_org_id_v1') ?? '');
+
+    final perm = await Geolocator.checkPermission();
+    if (perm != LocationPermission.always && perm != LocationPermission.whileInUse) {
+      await DeviceHealthReporter.report(
+        organizationId: diagOrgId,
+        employeeId: diagEmpId,
+        permissionOverride: perm == LocationPermission.deniedForever ? 'deniedForever' : 'denied',
+      );
+      secureLog('[PushNotificationService] Background location wakeup: permission not granted');
+      return;
+    }
+    final isGpsOn = await Geolocator.isLocationServiceEnabled();
+    if (!isGpsOn) {
+      await DeviceHealthReporter.report(
+        organizationId: diagOrgId,
+        employeeId: diagEmpId,
+        gpsEnabledOverride: false,
+      );
+      secureLog('[PushNotificationService] Background location wakeup: GPS is turned off on device');
+      return;
+    }
+    // Report healthy flags whenever wakeup succeeds
+    await DeviceHealthReporter.report(
+      organizationId: diagOrgId,
+      employeeId: diagEmpId,
+      gpsEnabledOverride: true,
+    );
 
     String? empId = data['employee_id']?.toString();
     String? orgId = data['organization_id']?.toString();
