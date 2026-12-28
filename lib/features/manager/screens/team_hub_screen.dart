@@ -25,7 +25,7 @@ class _TeamHubScreenState extends State<TeamHubScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _repo.checkAccess(forceRefresh: true);
+      if (mounted) _repo.checkAccess();
     });
   }
 
@@ -131,8 +131,8 @@ class _TeamHubScreenState extends State<TeamHubScreen> {
             color: AppColors.primary,
             onRefresh: () async {
               await Future.wait([
-                _repo.loadTeamForDate(_repo.selectedDate),
-                _repo.loadApprovals(),
+                _repo.loadTeamForDate(_repo.selectedDate, forceRefresh: true),
+                _repo.loadApprovals(forceRefresh: true),
               ]);
             },
             child: ListView(

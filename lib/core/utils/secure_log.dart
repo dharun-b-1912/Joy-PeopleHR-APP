@@ -21,8 +21,10 @@ void _ensureLoggerInitialized() {
   });
 }
 
+bool _bridgeDisabled = false;
+
 void _forwardToTerminalBridge(String line) {
-  if (!kIsWeb || !(kDebugMode || kProfileMode)) return;
+  if (!kIsWeb || !(kDebugMode || kProfileMode) || _bridgeDisabled) return;
   try {
     http
         .post(
@@ -30,8 +32,16 @@ void _forwardToTerminalBridge(String line) {
           headers: const {'Content-Type': 'application/json'},
           body: jsonEncode({'line': line}),
         )
+        .timeout(const Duration(milliseconds: 500))
+        .catchError((_) {
+          // Circuit-break after first failure so missing local log collector never causes lag/console spam
+          _bridgeDisabled = true;
+          return http.Response('', 503);
+        })
         .ignore();
-  } catch (_) {}
+  } catch (_) {
+    _bridgeDisabled = true;
+  }
 }
 
 void _emitLine(String line, [Level level = Level.INFO]) {

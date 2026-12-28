@@ -71,7 +71,7 @@ class _TeamApprovalsScreenState extends State<TeamApprovalsScreen> {
             actions: [
               IconButton(
                 icon: const Icon(CupertinoIcons.refresh, color: AppColors.textPrimary),
-                onPressed: () => _repo.loadApprovals(),
+                onPressed: () => _repo.loadApprovals(forceRefresh: true),
               ),
             ],
           ),
@@ -103,7 +103,7 @@ class _TeamApprovalsScreenState extends State<TeamApprovalsScreen> {
               Expanded(
                 child: RefreshIndicator(
                   color: AppColors.primary,
-                  onRefresh: () => _repo.loadApprovals(),
+                  onRefresh: () => _repo.loadApprovals(forceRefresh: true),
                   child: _repo.isApprovalsLoading && _repo.approvals.isEmpty
                       ? const Center(
                           child: CircularProgressIndicator(color: AppColors.primary),

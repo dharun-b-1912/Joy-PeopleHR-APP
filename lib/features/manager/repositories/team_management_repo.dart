@@ -33,6 +33,8 @@ class TeamManagementRepo extends ChangeNotifier {
   RealtimeChannel? _realtimeChannel;
   Timer? _realtimeDebounce;
   int _teamLoadSeq = 0;
+  DateTime? _lastTeamSyncAt;
+  DateTime? _lastApprovalsSyncAt;
 
   TeamSummary get summary => TeamSummary.fromMembers(members, approvals.length);
 
@@ -213,13 +215,22 @@ class TeamManagementRepo extends ChangeNotifier {
 
   /// Fetches assigned team members (or all active org employees for HR/Admin toggle)
   /// along with department, designation, and attendance for [date].
-  Future<void> loadTeamForDate(DateTime date) async {
+  Future<void> loadTeamForDate(DateTime date, {bool forceRefresh = false}) async {
     if (!SupabaseConfig.isConfigured) return;
+    final normalized = DateTime(date.year, date.month, date.day);
+    final isSameDate = normalized == selectedDate;
+    if (!forceRefresh &&
+        isSameDate &&
+        members.isNotEmpty &&
+        _lastTeamSyncAt != null &&
+        DateTime.now().difference(_lastTeamSyncAt!).inSeconds < 15) {
+      return;
+    }
     final seq = ++_teamLoadSeq;
-    selectedDate = DateTime(date.year, date.month, date.day);
-    isLoading = true;
+    selectedDate = normalized;
+    isLoading = members.isEmpty;
     lastError = null;
-    notifyListeners();
+    if (isLoading) notifyListeners();
 
     try {
       await _ensureSession();
@@ -371,6 +382,7 @@ class TeamManagementRepo extends ChangeNotifier {
 
       if (seq != _teamLoadSeq) return; // Discard stale response from rapid date switching
       members = built;
+      _lastTeamSyncAt = DateTime.now();
     } catch (e) {
       if (seq != _teamLoadSeq) return;
       lastError = e.toString();
@@ -384,10 +396,15 @@ class TeamManagementRepo extends ChangeNotifier {
   }
 
   /// Loads unified pending approvals across Leave, Regularization, OT, and WFH.
-  Future<void> loadApprovals() async {
+  Future<void> loadApprovals({bool forceRefresh = false}) async {
     if (!SupabaseConfig.isConfigured) return;
-    isApprovalsLoading = true;
-    notifyListeners();
+    if (!forceRefresh &&
+        _lastApprovalsSyncAt != null &&
+        DateTime.now().difference(_lastApprovalsSyncAt!).inSeconds < 15) {
+      return;
+    }
+    isApprovalsLoading = approvals.isEmpty;
+    if (isApprovalsLoading) notifyListeners();
 
     try {
       await _ensureSession();
@@ -569,6 +586,7 @@ class TeamManagementRepo extends ChangeNotifier {
       });
 
       approvals = items;
+      _lastApprovalsSyncAt = DateTime.now();
     } catch (e) {
       secureLog('[TeamRepo] loadApprovals error: $e');
     } finally {
@@ -738,6 +756,8 @@ class TeamManagementRepo extends ChangeNotifier {
       _realtimeChannel = null;
     }
     _teamLoadSeq++;
+    _lastTeamSyncAt = null;
+    _lastApprovalsSyncAt = null;
     hasCheckedAccess = false;
     hasTeamAccess = false;
     isHrOrAdmin = false;
