@@ -1,5 +1,6 @@
 import '../../../../widgets/dialogs/location_prominent_disclosure_dialog.dart';
 import '../../../../widgets/dialogs/region_mismatch_dialog.dart';
+import '../../../../widgets/dialogs/tracking_permissions_guard_dialog.dart';
 import '../../../../core/services/attendance_time_service.dart';
 import '../../../../core/services/shift_duration_calculator.dart';
 import 'dart:async';
@@ -160,6 +161,9 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
       if (TenantEntitlementService.instance.isFleetTrackingEnabled) {
         ShiftTrackingService.instance.syncCurrentDeviceLocation();
         ShiftTrackingService.instance.startShiftTracking();
+        if (mounted) {
+          TrackingPermissionsGuardDialog.checkAndShowIfNeeded(context);
+        }
       } else {
         ShiftTrackingService.instance.stopShiftTracking();
       }
@@ -189,6 +193,9 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen> with WidgetsB
       AttendanceService.instance.fetchTodayAttendance();
       if (TenantEntitlementService.instance.isFleetTrackingEnabled) {
         ShiftTrackingService.instance.syncCurrentDeviceLocation();
+        if (mounted) {
+          TrackingPermissionsGuardDialog.checkAndShowIfNeeded(context);
+        }
       }
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       LocationService.instance.pauseTracking();
