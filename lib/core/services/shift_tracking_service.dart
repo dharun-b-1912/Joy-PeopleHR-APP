@@ -546,33 +546,33 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       secureLog('[ShiftTracking] Initial position capture failed: $e');
     }
 
-    // 2. Stream updates with 10-meter distance filter & Foreground Notification (Google Fused Location)
+    // 2. Battery-balanced stream updates (50m displacement filter & 60s interval; avoids continuous GPS satellite lock)
     late final LocationSettings locationSettings;
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       locationSettings = AndroidSettings(
-        accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 10, // 10-meter displacement trigger
-        intervalDuration: const Duration(seconds: 15),
+        accuracy: LocationAccuracy.medium,
+        distanceFilter: 50,
+        intervalDuration: const Duration(seconds: 60),
         foregroundNotificationConfig: const ForegroundNotificationConfig(
           notificationTitle: "JOY PeopleHR • On-Duty Shift Tracking",
-          notificationText: "Live GPS active during checked-in shift hours",
+          notificationText: "Battery-saver shift location active",
           notificationIcon: AndroidResource(name: 'ic_stat_notify', defType: 'drawable'),
-          enableWakeLock: true,
-          enableWifiLock: true,
+          enableWakeLock: false,
+          enableWifiLock: false,
           setOngoing: true,
         ),
       );
     } else if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
       locationSettings = AppleSettings(
-        accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 10,
-        pauseLocationUpdatesAutomatically: false,
+        accuracy: LocationAccuracy.medium,
+        distanceFilter: 50,
+        pauseLocationUpdatesAutomatically: true,
         showBackgroundLocationIndicator: true,
       );
     } else {
       locationSettings = const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 10,
+        accuracy: LocationAccuracy.medium,
+        distanceFilter: 50,
       );
     }
 
@@ -600,31 +600,21 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
-    // 3. 60-Second stationary heartbeat (with indoor Wi-Fi/Cell medium-accuracy fallback)
+    // 3. 5-Minute battery-safe stationary heartbeat (uses low-power Wi-Fi/Cell fix; no forced high-power GPS lock)
     _stationaryHeartbeatTimer?.cancel();
-    _stationaryHeartbeatTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+    _stationaryHeartbeatTimer = Timer.periodic(const Duration(minutes: 5), (_) async {
       if (!_isTracking) return;
       try {
         Position? pos;
         try {
           pos = await Geolocator.getCurrentPosition(
             locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.high,
-              timeLimit: Duration(seconds: 6),
+              accuracy: LocationAccuracy.low,
+              timeLimit: Duration(seconds: 8),
             ),
           );
         } catch (_) {
-          // Indoors (weak satellite signal): fall back to Wi-Fi/Cell Fused Location
-          try {
-            pos = await Geolocator.getCurrentPosition(
-              locationSettings: const LocationSettings(
-                accuracy: LocationAccuracy.medium,
-                timeLimit: Duration(seconds: 6),
-              ),
-            );
-          } catch (_) {
-            pos = await Geolocator.getLastKnownPosition();
-          }
+          pos = await Geolocator.getLastKnownPosition();
         }
         if (pos != null) {
           await _recordPosition(pos, isHeartbeat: true);

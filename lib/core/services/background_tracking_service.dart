@@ -55,8 +55,8 @@ void callbackDispatcher() {
       try {
         pos = await Geolocator.getCurrentPosition(
           locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 15),
+            accuracy: LocationAccuracy.medium,
+            timeLimit: Duration(seconds: 12),
           ),
         );
       } catch (_) {
