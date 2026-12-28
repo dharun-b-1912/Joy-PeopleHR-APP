@@ -68,6 +68,7 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
 
   bool _isDriveMode = false;
   bool get isDriveMode => _isDriveMode;
+  bool _isSwitchingStream = false;
   DateTime? _lastMovingAt;
   final List<Map<String, dynamic>> _pendingTrailQueue = [];
   bool _isFlushingTrails = false;
@@ -646,36 +647,50 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _attachPositionStream({required bool driveMode}) async {
-    await _positionSub?.cancel();
-    _isDriveMode = driveMode;
-    final settings = _buildLocationSettings(driveMode: driveMode);
+    if (_isSwitchingStream) return;
+    _isSwitchingStream = true;
     try {
-      _positionSub = Geolocator.getPositionStream(locationSettings: settings).listen(
-        (pos) => _recordPosition(pos),
-        onError: (err) => secureLog('[ShiftTracking] Stream error: $err'),
-      );
-      secureLog('[ShiftTracking] Adaptive stream mode -> ${driveMode ? "DRIVE (high/15m/8s)" : "POWER-SAVE (medium/50m/60s)"}');
-    } catch (e) {
-      secureLog('[ShiftTracking] Adaptive stream failed ($e), falling back to standard stream...');
+      final prevSub = _positionSub;
+      _positionSub = null;
+      await prevSub?.cancel();
+      _isDriveMode = driveMode;
+      final settings = _buildLocationSettings(driveMode: driveMode);
       try {
-        _positionSub = Geolocator.getPositionStream(
-          locationSettings: LocationSettings(
-            accuracy: driveMode ? LocationAccuracy.high : LocationAccuracy.medium,
-            distanceFilter: driveMode ? 15 : 50,
-          ),
-        ).listen(
+        _positionSub = Geolocator.getPositionStream(locationSettings: settings).listen(
           (pos) => _recordPosition(pos),
-          onError: (err) => secureLog('[ShiftTracking] Fallback stream error: $err'),
+          onError: (err) => secureLog('[ShiftTracking] Stream error: $err'),
         );
-      } catch (e2) {
-        secureLog('[ShiftTracking] Fallback stream failed: $e2');
+        secureLog('[ShiftTracking] Adaptive stream mode -> ${driveMode ? "DRIVE (high/15m/8s)" : "POWER-SAVE (medium/50m/60s)"}');
+      } catch (e) {
+        secureLog('[ShiftTracking] Adaptive stream failed ($e), falling back to standard stream...');
+        try {
+          _positionSub = Geolocator.getPositionStream(
+            locationSettings: LocationSettings(
+              accuracy: driveMode ? LocationAccuracy.high : LocationAccuracy.medium,
+              distanceFilter: driveMode ? 15 : 50,
+            ),
+          ).listen(
+            (pos) => _recordPosition(pos),
+            onError: (err) => secureLog('[ShiftTracking] Fallback stream error: $err'),
+          );
+        } catch (e2) {
+          secureLog('[ShiftTracking] Fallback stream failed: $e2');
+        }
       }
+      notifyListeners();
+    } finally {
+      _isSwitchingStream = false;
     }
-    notifyListeners();
   }
 
   void _updateAdaptiveDriveMode(Position currentPos) {
-    if (!_isTracking || kIsWeb) return;
+    if (!_isTracking || kIsWeb || _isSwitchingStream) return;
+    // Android 12-16 throws ForegroundServiceStartNotAllowedException if a foreground
+    // service is cancelled and restarted while the app is not resumed in the foreground.
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      return;
+    }
     final speedKmh = (currentPos.speed.isFinite && currentPos.speed > 0) ? currentPos.speed * 3.6 : 0.0;
     double legMeters = 0.0;
     if (_lastRecordedPosition != null) {

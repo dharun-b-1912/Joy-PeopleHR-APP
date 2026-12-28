@@ -81,8 +81,18 @@
 # ─── Google Play In-App Updates & Play Core ───────────────────────
 -keep class com.google.android.play.core.** { *; }
 -keep class de.gigadroid.inappupdate.** { *; }
+-keep class de.ffuf.in_app_update.** { *; }
 -dontwarn com.google.android.play.core.**
 -dontwarn de.gigadroid.inappupdate.**
+-dontwarn de.ffuf.in_app_update.**
+
+# ─── WorkManager & Fused Location (Prevent R8 Release Crash) ──────
+-keep class dev.fluttercommunity.workmanager.** { *; }
+-keep class androidx.work.** { *; }
+-keep class com.google.android.gms.location.** { *; }
+-dontwarn dev.fluttercommunity.workmanager.**
+-dontwarn androidx.work.**
+-dontwarn com.google.android.gms.location.**
 
 # ─── Camera, CameraX & Biometrics Hardware Plugin ─────────────────
 -keep class io.flutter.plugins.camera.** { *; }
