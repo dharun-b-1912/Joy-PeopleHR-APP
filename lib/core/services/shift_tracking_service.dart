@@ -66,6 +66,12 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
   bool _isMoving = false;
   bool get isMoving => _isMoving;
 
+  bool _isDriveMode = false;
+  bool get isDriveMode => _isDriveMode;
+  DateTime? _lastMovingAt;
+  final List<Map<String, dynamic>> _pendingTrailQueue = [];
+  bool _isFlushingTrails = false;
+
   DateTime? _lastPingTime;
   DateTime? get lastPingTime => _lastPingTime;
 
@@ -147,7 +153,10 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<bool> _insertTrailViaTelemetry(Map<String, dynamic> payload) async {
     final token = await _getTelemetryAccessToken();
-    if (token == null) return false;
+    if (token == null) {
+      _enqueuePendingTrail(payload);
+      return false;
+    }
 
     try {
       final uri = Uri.parse('${SupabaseConfig.url}/rest/v1/employee_location_trails');
@@ -161,13 +170,52 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
         body: jsonEncode(payload),
       );
       if (res.statusCode >= 200 && res.statusCode < 300) {
+        if (_pendingTrailQueue.isNotEmpty) {
+          unawaited(_flushPendingTrails(token));
+        }
         return true;
       }
       secureLog('[ShiftTracking] Telemetry trail insert failed: ${res.statusCode} ${res.body}');
+      _enqueuePendingTrail(payload);
     } catch (e) {
       secureLog('[ShiftTracking] Telemetry trail insert error: $e');
+      _enqueuePendingTrail(payload);
     }
     return false;
+  }
+
+  void _enqueuePendingTrail(Map<String, dynamic> payload) {
+    if (_pendingTrailQueue.length >= 200) {
+      _pendingTrailQueue.removeAt(0);
+    }
+    _pendingTrailQueue.add(Map<String, dynamic>.from(payload));
+  }
+
+  Future<void> _flushPendingTrails(String token) async {
+    if (_isFlushingTrails || _pendingTrailQueue.isEmpty) return;
+    _isFlushingTrails = true;
+    try {
+      final batch = List<Map<String, dynamic>>.from(_pendingTrailQueue.take(50));
+      final uri = Uri.parse('${SupabaseConfig.url}/rest/v1/employee_location_trails');
+      final res = await http.post(
+        uri,
+        headers: {
+          'apikey': SupabaseConfig.anonKey,
+          'Authorization': 'Bearer $token',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(batch),
+      );
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final removeCount = batch.length.clamp(0, _pendingTrailQueue.length);
+        _pendingTrailQueue.removeRange(0, removeCount);
+        secureLog('[ShiftTracking] Flushed $removeCount buffered trail waypoints.');
+      }
+    } catch (e) {
+      secureLog('[ShiftTracking] Buffered trail flush error: $e');
+    } finally {
+      _isFlushingTrails = false;
+    }
   }
 
   Future<void> _loadTodayCumulativeDistance() async {
@@ -536,59 +584,8 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       secureLog('[ShiftTracking] Initial position capture failed: $e');
     }
 
-    // 2. Battery-balanced stream updates (50m displacement filter & 60s interval; avoids continuous GPS satellite lock)
-    late final LocationSettings locationSettings;
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      locationSettings = AndroidSettings(
-        accuracy: LocationAccuracy.medium,
-        distanceFilter: 50,
-        intervalDuration: const Duration(seconds: 60),
-        foregroundNotificationConfig: const ForegroundNotificationConfig(
-          notificationTitle: "JOY PeopleHR • On-Duty Shift Tracking",
-          notificationText: "Battery-saver shift location active",
-          notificationIcon: AndroidResource(name: 'ic_stat_notify', defType: 'drawable'),
-          enableWakeLock: false,
-          enableWifiLock: false,
-          setOngoing: true,
-        ),
-      );
-    } else if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
-      locationSettings = AppleSettings(
-        accuracy: LocationAccuracy.medium,
-        distanceFilter: 50,
-        pauseLocationUpdatesAutomatically: true,
-        showBackgroundLocationIndicator: true,
-      );
-    } else {
-      locationSettings = const LocationSettings(
-        accuracy: LocationAccuracy.medium,
-        distanceFilter: 50,
-      );
-    }
-
-    try {
-      _positionSub = Geolocator.getPositionStream(
-        locationSettings: locationSettings,
-      ).listen(
-        (pos) => _recordPosition(pos),
-        onError: (err) => secureLog('[ShiftTracking] Stream error: $err'),
-      );
-    } catch (e) {
-      secureLog('[ShiftTracking] Foreground stream failed ($e), falling back to standard stream...');
-      try {
-        _positionSub = Geolocator.getPositionStream(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 10,
-          ),
-        ).listen(
-          (pos) => _recordPosition(pos),
-          onError: (err) => secureLog('[ShiftTracking] Fallback stream error: $err'),
-        );
-      } catch (e2) {
-        secureLog('[ShiftTracking] Fallback stream failed: $e2');
-      }
-    }
+    // 2. Attach adaptive position stream (starts in battery-safe Power-Save; auto-upgrades to Drive Mode on motion)
+    await _attachPositionStream(driveMode: false);
 
     // 3. 5-Minute battery-safe stationary heartbeat (uses low-power Wi-Fi/Cell fix; no forced high-power GPS lock)
     _stationaryHeartbeatTimer?.cancel();
@@ -613,6 +610,95 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
         secureLog('[ShiftTracking] Heartbeat failed: $e');
       }
     });
+  }
+
+  LocationSettings _buildLocationSettings({required bool driveMode}) {
+    final accuracy = driveMode ? LocationAccuracy.high : LocationAccuracy.medium;
+    final distanceFilter = driveMode ? 15 : 50;
+    final interval = driveMode ? const Duration(seconds: 8) : const Duration(seconds: 60);
+    final label = driveMode
+        ? 'Smooth live route tracking active (Drive Mode)'
+        : 'Battery-saver shift location active';
+
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      return AndroidSettings(
+        accuracy: accuracy,
+        distanceFilter: distanceFilter,
+        intervalDuration: interval,
+        foregroundNotificationConfig: ForegroundNotificationConfig(
+          notificationTitle: "JOY PeopleHR • On-Duty Shift Tracking",
+          notificationText: label,
+          notificationIcon: const AndroidResource(name: 'ic_stat_notify', defType: 'drawable'),
+          enableWakeLock: false,
+          enableWifiLock: false,
+          setOngoing: true,
+        ),
+      );
+    } else if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      return AppleSettings(
+        accuracy: accuracy,
+        distanceFilter: distanceFilter,
+        pauseLocationUpdatesAutomatically: !driveMode,
+        showBackgroundLocationIndicator: true,
+      );
+    }
+    return LocationSettings(accuracy: accuracy, distanceFilter: distanceFilter);
+  }
+
+  Future<void> _attachPositionStream({required bool driveMode}) async {
+    await _positionSub?.cancel();
+    _isDriveMode = driveMode;
+    final settings = _buildLocationSettings(driveMode: driveMode);
+    try {
+      _positionSub = Geolocator.getPositionStream(locationSettings: settings).listen(
+        (pos) => _recordPosition(pos),
+        onError: (err) => secureLog('[ShiftTracking] Stream error: $err'),
+      );
+      secureLog('[ShiftTracking] Adaptive stream mode -> ${driveMode ? "DRIVE (high/15m/8s)" : "POWER-SAVE (medium/50m/60s)"}');
+    } catch (e) {
+      secureLog('[ShiftTracking] Adaptive stream failed ($e), falling back to standard stream...');
+      try {
+        _positionSub = Geolocator.getPositionStream(
+          locationSettings: LocationSettings(
+            accuracy: driveMode ? LocationAccuracy.high : LocationAccuracy.medium,
+            distanceFilter: driveMode ? 15 : 50,
+          ),
+        ).listen(
+          (pos) => _recordPosition(pos),
+          onError: (err) => secureLog('[ShiftTracking] Fallback stream error: $err'),
+        );
+      } catch (e2) {
+        secureLog('[ShiftTracking] Fallback stream failed: $e2');
+      }
+    }
+    notifyListeners();
+  }
+
+  void _updateAdaptiveDriveMode(Position currentPos) {
+    if (!_isTracking || kIsWeb) return;
+    final speedKmh = (currentPos.speed.isFinite && currentPos.speed > 0) ? currentPos.speed * 3.6 : 0.0;
+    double legMeters = 0.0;
+    if (_lastRecordedPosition != null) {
+      legMeters = Geolocator.distanceBetween(
+        _lastRecordedPosition!.latitude,
+        _lastRecordedPosition!.longitude,
+        currentPos.latitude,
+        currentPos.longitude,
+      );
+    }
+    final isMovingNow = (speedKmh >= 5.0 || (legMeters >= 50.0 && currentPos.accuracy <= 60.0));
+    final now = DateTime.now();
+    if (isMovingNow) {
+      _lastMovingAt = now;
+      if (!_isDriveMode) {
+        unawaited(_attachPositionStream(driveMode: true));
+      }
+    } else if (_isDriveMode && speedKmh < 1.5) {
+      final lastMove = _lastMovingAt ?? now;
+      if (now.difference(lastMove) >= const Duration(minutes: 2)) {
+        unawaited(_attachPositionStream(driveMode: false));
+      }
+    }
   }
 
   /// Records a verified position acquired by LocationService so Home Screen & Fleet Radar never mismatch
@@ -643,6 +729,9 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
     final empId = user.dataId.isNotEmpty ? user.dataId : user.employeeId;
 
     if (orgId.isEmpty || empId.isEmpty) return;
+
+    // Dynamically switch between Power-Save (stationary) and Drive Mode (high/15m/8s smooth turns)
+    _updateAdaptiveDriveMode(currentPos);
 
     // Strict demo account rule: Never broadcast telemetry for demo or ghost accounts
     final email = (user.officeEmail ?? user.personalEmail).toLowerCase().trim();
