@@ -166,6 +166,14 @@ class CrashReportingService {
   }) async {
     try {
       final errStr = _sanitizeString(error.toString());
+
+      // Never spam production JOY Sentinel Telegram alerts with Flutter Web debug hot-restart teardown assertions
+      if (kDebugMode &&
+          kIsWeb &&
+          errStr.contains('Trying to render a disposed EngineFlutterView')) {
+        return;
+      }
+
       final now = DateTime.now().millisecondsSinceEpoch;
       final sentinelCode = errorCode ?? 'MOBILE-001';
       final throttleKey = '$sentinelCode:${errStr.length > 40 ? errStr.substring(0, 40) : errStr}';
