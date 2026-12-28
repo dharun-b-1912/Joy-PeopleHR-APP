@@ -628,12 +628,34 @@ class _EmployeeLocationScreenState extends State<EmployeeLocationScreen> {
 
   double _calculateTotalDistanceKm() {
     if (_rawTrails.isEmpty) return 0.0;
+    // Compute authoritative point-to-point distance across valid ordered waypoints
+    // so long background gaps (e.g. highway travel) are never dropped when
+    // displacement_meters was capped or reset by the OS scheduler.
+    final sorted = List<Map<String, dynamic>>.from(_rawTrails)
+      ..sort((a, b) {
+        final tA = DateTime.tryParse(a['recorded_at']?.toString() ?? '') ?? DateTime(0);
+        final tB = DateTime.tryParse(b['recorded_at']?.toString() ?? '') ?? DateTime(0);
+        return tA.compareTo(tB);
+      });
     double meters = 0.0;
-    for (final r in _rawTrails) {
-      final d = (r['displacement_meters'] as num?)?.toDouble() ?? 0.0;
-      meters += d;
+    double? prevLat;
+    double? prevLng;
+    for (final r in sorted) {
+      final lat = (r['latitude'] as num?)?.toDouble() ?? 0.0;
+      final lng = (r['longitude'] as num?)?.toDouble() ?? 0.0;
+      final acc = (r['accuracy'] as num?)?.toDouble() ?? 0.0;
+      if (lat == 0.0 && lng == 0.0) continue;
+      if (acc > 150.0) continue;
+      if (prevLat != null && prevLng != null) {
+        final leg = Geolocator.distanceBetween(prevLat, prevLng, lat, lng);
+        if (leg >= 10.0) {
+          meters += leg;
+        }
+      }
+      prevLat = lat;
+      prevLng = lng;
     }
-    return meters / 1000;
+    return meters / 1000.0;
   }
 
   String _formatActiveWindow() {
