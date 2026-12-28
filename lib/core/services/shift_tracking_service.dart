@@ -825,6 +825,12 @@ class ShiftTrackingService extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
 
+    // Never let a coarse desktop/browser Wi-Fi fix overwrite a field employee's real mobile GPS location
+    if (kIsWeb && currentPos.accuracy > 100.0) {
+      secureLog('[ShiftTracking] Skipping coarse web browser location sync (accuracy=${currentPos.accuracy.toStringAsFixed(0)}m > 100m)');
+      return;
+    }
+
     try {
       final supabase = Supabase.instance.client;
 
