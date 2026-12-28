@@ -171,8 +171,8 @@ class TeamManagementRepo extends ChangeNotifier {
               .select('id')
               .eq('organization_id', _myOrgId!)
               .eq('reporting_manager_id', _myEmployeeUuid!)
-              .neq('status', 'TERMINATED')
-              .neq('status', 'RESIGNED')
+              .neq('employment_status', 'TERMINATED')
+              .neq('employment_status', 'RESIGNED')
               .limit(1);
           hasDirectReports = res.isNotEmpty;
         } catch (e) {
@@ -237,7 +237,7 @@ class TeamManagementRepo extends ChangeNotifier {
           .from('employees')
           .select(
             'id, employee_code, first_name, last_name, phone, work_email, '
-            'avatar_url, biometric_pin, status, department_id, designation_id, '
+            'avatar_url, employment_status, department_id, designation_id, '
             'reporting_manager_id',
           )
           .eq('organization_id', orgId);
@@ -253,7 +253,7 @@ class TeamManagementRepo extends ChangeNotifier {
 
       final rawEmps = await empQuery.order('employee_code', ascending: true);
       final activeEmps = rawEmps.where((e) {
-        final st = (e['status'] ?? 'ACTIVE').toString().toUpperCase();
+        final st = (e['employment_status'] ?? 'ACTIVE').toString().toUpperCase();
         return st != 'TERMINATED' && st != 'RESIGNED' && st != 'INACTIVE' && st != 'EXITED';
       }).toList();
 
@@ -272,7 +272,7 @@ class TeamManagementRepo extends ChangeNotifier {
             .eq('organization_id', orgId)),
         _safeFetch(() => _client
             .from('designations')
-            .select('id, name')
+            .select('id, title')
             .eq('organization_id', orgId)),
         _safeFetch(() => _client
             .from('attendance_daily')
@@ -294,7 +294,7 @@ class TeamManagementRepo extends ChangeNotifier {
         for (final d in results[0]) d['id'].toString(): (d['name'] ?? 'General').toString(),
       };
       final desigMap = <String, String>{
-        for (final d in results[1]) d['id'].toString(): (d['name'] ?? 'Staff').toString(),
+        for (final d in results[1]) d['id'].toString(): (d['title'] ?? d['name'] ?? 'Staff').toString(),
       };
       final attMap = <String, Map<String, dynamic>>{
         for (final a in results[2]) a['employee_id'].toString(): a,
@@ -355,7 +355,7 @@ class TeamManagementRepo extends ChangeNotifier {
             phone: e['phone']?.toString(),
             email: e['work_email']?.toString(),
             avatarUrl: e['avatar_url']?.toString(),
-            biometricPin: e['biometric_pin']?.toString(),
+            biometricPin: null,
             state: state,
             checkInTime: parsedIn,
             checkOutTime: parsedOut,
@@ -455,7 +455,7 @@ class TeamManagementRepo extends ChangeNotifier {
         }),
         _safeFetch(() {
           var q = _client
-              .from('overtime_requests')
+              .from('overtime_records')
               .select('*')
               .eq('organization_id', orgId)
               .eq('status', 'PENDING');
@@ -537,7 +537,7 @@ class TeamManagementRepo extends ChangeNotifier {
           reason: (r['reason'] ?? r['remarks'] ?? '').toString(),
           status: (r['status'] ?? 'PENDING').toString(),
           createdAt: _parseDateTime(r['created_at']),
-          sourceTable: 'overtime_requests',
+          sourceTable: 'overtime_records',
           raw: r,
         ));
       }
