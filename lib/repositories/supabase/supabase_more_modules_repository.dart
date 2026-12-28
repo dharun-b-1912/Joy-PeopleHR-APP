@@ -166,33 +166,52 @@ class SupabaseMoreModulesRepository implements IMoreModulesRepository {
       if (!SupabaseConfig.isConfigured) return [];
 
       // Canonical announcement query:
-      // - channel = 'IN_APP' (only valid channel for in-app broadcast)
-      // - recipient_user_id IS NULL (null = broadcast to entire org)
-      // RLS on notification_events enforces organization_id isolation.
+      // - channel = 'IN_APP'
+      // - recipient_user_id IS NULL (org-wide broadcasts only)
+      // - strictly scoped to current user's organization_id
+      final orgId = UserService.instance.currentUser.organizationId;
+      var query = _client
+          .from('notification_events')
+          .select('*')
+          .eq('channel', 'IN_APP')
+          .isFilter('recipient_user_id', null);
+      if (orgId != null && orgId.isNotEmpty) {
+        query = query.eq('organization_id', orgId);
+      }
       final rows = await withTimeout(
-        _client
-            .from('notification_events')
-            .select('*')
-            .eq('channel', 'IN_APP')
-            .isFilter('recipient_user_id', null)
-            .order('created_at', ascending: false)
-            .limit(30),
+        query.order('created_at', ascending: false).limit(50),
       );
 
-      return (rows as List).map<AnnouncementModel>((row) {
-        // All rows here are org-broadcast announcements (recipient_user_id IS NULL)
-        return AnnouncementModel(
+      final result = <AnnouncementModel>[];
+      for (final row in (rows as List)) {
+        final rawTitle = row['title']?.toString() ?? 'Announcement';
+        final rawMsg = row['message']?.toString() ?? '';
+        final lt = rawTitle.toLowerCase();
+        final lm = rawMsg.toLowerCase();
+        // Defense-in-depth: never render private approval/punch alerts as public announcements
+        final isPrivateLeak = lt.contains('approved') ||
+            lt.contains('rejected') ||
+            lt.contains('check-in') ||
+            lt.contains('check-out') ||
+            lt.contains('punch') ||
+            lm.contains('your attendance') ||
+            lm.contains('your leave') ||
+            lm.contains('regularization was');
+        if (isPrivateLeak) continue;
+
+        result.add(AnnouncementModel(
           id: row['id']?.toString() ?? '',
-          title: row['title']?.toString() ?? 'Announcement',
-          content: row['message']?.toString() ?? '',
+          title: rawTitle,
+          content: rawMsg,
           author: 'HR Management',
-          isImportant: true, // broadcasts are always important
+          isImportant: true,
           publishedAt: DateTime.tryParse(row['sent_at']?.toString() ??
                   row['created_at']?.toString() ??
                   '') ??
               DateTime.now(),
-        );
-      }).toList();
+        ));
+      }
+      return result;
     } catch (e) {
       secureLog('[Announcements] getAnnouncements error: $e');
       return [];

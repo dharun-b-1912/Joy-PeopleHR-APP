@@ -318,23 +318,41 @@ class SupabaseEmployeeRelationsRepository {
     if (!SupabaseConfig.isConfigured) return [];
     try {
       // Query canonical company-wide announcements from notification_events
-      // recipient_user_id IS NULL ensures private employee notifications are excluded
-      final rows = await _client
+      // Strictly scoped by organization_id and recipient_user_id IS NULL
+      final orgId = UserService.instance.currentUser.organizationId;
+      var query = _client
           .from('notification_events')
           .select('*')
           .eq('channel', 'IN_APP')
-          .isFilter('recipient_user_id', null)
-          .order('created_at', ascending: false)
-          .limit(50);
+          .isFilter('recipient_user_id', null);
+      if (orgId != null && orgId.isNotEmpty) {
+        query = query.eq('organization_id', orgId);
+      }
+      final rows = await query.order('created_at', ascending: false).limit(50);
 
       final List<CommunicationModel> result = [];
       for (final r in rows) {
+        final rawTitle = r['title']?.toString() ?? 'Announcement';
+        final rawMsg = r['message']?.toString() ?? '';
+        final lt = rawTitle.toLowerCase();
+        final lm = rawMsg.toLowerCase();
+        // Defense-in-depth: never display private approval/punch alerts as public announcements
+        final isPrivateLeak = lt.contains('approved') ||
+            lt.contains('rejected') ||
+            lt.contains('check-in') ||
+            lt.contains('check-out') ||
+            lt.contains('punch') ||
+            lm.contains('your attendance') ||
+            lm.contains('your leave') ||
+            lm.contains('regularization was');
+        if (isPrivateLeak) continue;
+
         final id = r['id']?.toString() ?? '';
         final isRead = r['is_read'] == true;
         result.add(CommunicationModel(
           id: id,
-          title: r['title']?.toString() ?? 'Announcement',
-          body: r['message']?.toString() ?? '',
+          title: rawTitle,
+          body: rawMsg,
           communicationType: 'ANNOUNCEMENT',
           priority: 'NORMAL',
           status: 'PUBLISHED',
