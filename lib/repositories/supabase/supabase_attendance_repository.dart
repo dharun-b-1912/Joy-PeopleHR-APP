@@ -808,10 +808,23 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
       final int maxDay = isCurrentMonth ? now.day : totalDaysInMonth;
       final List<TimesheetEntryModel> fullMonthList = [];
 
+      // Determine whether this org/employee operates a 6-day week (Mon-Sat, Sunday-only off).
+      // Known 6-day manufacturing tenant (Jawin Technocrafts) or any employee with a Saturday punch this month.
+      final orgIdForWeekRule = (user.organizationId ?? user.companyId).trim().toLowerCase();
+      final bool hasSaturdayWorkThisMonth = dailyMap.entries.any((entry) {
+        final d = DateTime.tryParse(entry.key);
+        final hasPunch = entry.value['first_check_in'] != null;
+        return d != null && d.weekday == DateTime.saturday && hasPunch;
+      });
+      final bool isSixDayWorkWeek =
+          orgIdForWeekRule == 'c2946ee3-a16b-4691-8192-4f5a56ca5005' || hasSaturdayWorkThisMonth;
+
       for (int day = 1; day <= maxDay; day++) {
         final date = DateTime(y, m, day);
         final dateStr = '$y-${m.toString().padLeft(2, '0')}-${day.toString().padLeft(2, '0')}';
-        final isWeekend = date.weekday == DateTime.saturday || date.weekday == DateTime.sunday;
+        final isWeekend = isSixDayWorkWeek
+            ? (date.weekday == DateTime.sunday)
+            : (date.weekday == DateTime.saturday || date.weekday == DateTime.sunday);
         final isPast = dateStr.compareTo(todayDateStr) < 0;
         final isToday = dateStr == todayDateStr;
 
@@ -893,13 +906,23 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
         }
 
         DayAttendanceStatus status;
+        final dbStatusUpper = (dailyRecord?['status'] ?? '').toString().trim().toUpperCase();
 
         if (isRegularizedApproved) {
           status = DayAttendanceStatus.present;
+        } else if (dbStatusUpper == 'ON_LEAVE' || dbStatusUpper == 'LEAVE' || leaveDates.contains(dateStr)) {
+          status = DayAttendanceStatus.leave;
+        } else if (dbStatusUpper == 'WEEK_OFF' || dbStatusUpper == 'WEEKLY_OFF' || dbStatusUpper == 'HOLIDAY' || dbStatusUpper == 'REST_DAY') {
+          status = firstCheckIn != null ? DayAttendanceStatus.present : DayAttendanceStatus.weekOff;
+        } else if (dbStatusUpper == 'MISSED_PUNCH' || dbStatusUpper == 'MISSING_PUNCH' || dbStatusUpper == 'NOT_PAYABLE') {
+          status = (isToday || isYesterdayActiveOvernight)
+              ? DayAttendanceStatus.present
+              : DayAttendanceStatus.notPayable;
         } else if (firstCheckIn != null) {
           if (lastCheckOut != null) {
-            // Checked in AND checked out
-            if (netMinutes >= 360) {
+            if (dbStatusUpper == 'HALF_DAY') {
+              status = DayAttendanceStatus.halfDay;
+            } else if (netMinutes >= 360) {
               // >= 6.0 hours => Full Day Present
               status = DayAttendanceStatus.present;
             } else if (netMinutes > 0) {
@@ -915,8 +938,8 @@ class SupabaseAttendanceRepository implements IAttendanceRepository {
             // Past day checked in, but NO checkout punch => Not Payable (Missing Checkout)
             status = DayAttendanceStatus.notPayable;
           }
-        } else if (leaveDates.contains(dateStr)) {
-          status = DayAttendanceStatus.leave;
+        } else if (dbStatusUpper == 'ABSENT') {
+          status = DayAttendanceStatus.absent;
         } else if (isWeekend) {
           status = DayAttendanceStatus.weekOff;
         } else if (isPast) {
